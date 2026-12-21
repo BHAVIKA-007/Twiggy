@@ -15,10 +15,16 @@ const dishes = JSON.parse(
 function createTestApp(clock = () => new Date('2026-12-21T12:30:00.000Z')) {
   const RestaurantModel = {
     findOne: ({ id }) => ({
-      lean: async () => restaurants.find((restaurant) => restaurant.id === id) || null
+      lean: async () => {
+        const restaurant = restaurants.find((entry) => entry.id === id);
+        return restaurant ? { ...restaurant, _id: `mongo-${restaurant.id}` } : null;
+      }
     }),
     find: ({ city }) => ({
-      lean: async () => restaurants.filter((restaurant) => restaurant.city === city)
+      lean: async () =>
+        restaurants
+          .filter((restaurant) => restaurant.city === city)
+          .map((restaurant) => ({ ...restaurant, _id: `mongo-${restaurant.id}` }))
     })
   };
   const DishModel = {
@@ -28,7 +34,7 @@ function createTestApp(clock = () => new Date('2026-12-21T12:30:00.000Z')) {
           typeof query.restaurant_id === 'string'
             ? dish.restaurant_id === query.restaurant_id
             : query.restaurant_id.$in.includes(dish.restaurant_id)
-        )
+        ).map((dish) => ({ ...dish, _id: `mongo-${dish.id}` }))
     })
   };
   const app = express();
@@ -52,6 +58,20 @@ test('GET /restaurants filters by cuisine', async () => {
   assert.equal(response.status, 200);
   assert.ok(response.body.length > 0);
   assert.ok(response.body.every((restaurant) => restaurant.cuisine === 'South Indian'));
+});
+
+test('GET /restaurants omits descriptions and MongoDB _id fields', async () => {
+  const response = await search({ city: 'Bengaluru' });
+
+  assert.equal(response.status, 200);
+  assert.ok(response.body.length > 0);
+  for (const restaurant of response.body) {
+    assert.equal(Object.hasOwn(restaurant, 'description'), false);
+    assert.equal(Object.hasOwn(restaurant, '_id'), false);
+    for (const dish of restaurant.dishes) {
+      assert.equal(Object.hasOwn(dish, '_id'), false);
+    }
+  }
 });
 
 test('GET /restaurants filters dishes to vegetarian when veg=true', async () => {
@@ -200,6 +220,8 @@ test('GET /restaurants/:id/menu returns a restaurant and its dishes without desc
   assert.equal(response.body.restaurant.status, 'open');
   assert.equal(response.body.dishes.length, 25);
   assert.equal(Object.hasOwn(response.body.restaurant, 'description'), false);
+  assert.equal(Object.hasOwn(response.body.restaurant, '_id'), false);
+  assert.ok(response.body.dishes.every((dish) => !Object.hasOwn(dish, '_id')));
 });
 
 test('GET /restaurants/:id/menu returns 404 for an unknown valid ID', async () => {
@@ -224,6 +246,8 @@ test('GET /restaurants/:id/menu includes a closed restaurant menu and status', a
   assert.equal(response.body.restaurant.status, 'closed');
   assert.equal(response.body.dishes.length, 25);
   assert.equal(Object.hasOwn(response.body.restaurant, 'description'), false);
+  assert.equal(Object.hasOwn(response.body.restaurant, '_id'), false);
+  assert.ok(response.body.dishes.every((dish) => !Object.hasOwn(dish, '_id')));
 });
 
 test('search and menu statuses honor regular and overnight opening boundaries', async () => {

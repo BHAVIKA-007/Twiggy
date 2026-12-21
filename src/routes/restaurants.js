@@ -93,6 +93,40 @@ function estimateEtaMinutes(restaurant, dish, destination) {
   return dish.prep_minutes + travelMinutes;
 }
 
+function toRestaurantResponse(restaurant, status) {
+  return {
+    id: restaurant.id,
+    name: restaurant.name,
+    city: restaurant.city,
+    cuisine: restaurant.cuisine,
+    lat: restaurant.lat,
+    lng: restaurant.lng,
+    rating: restaurant.rating,
+    open_hours: restaurant.open_hours,
+    is_open: restaurant.is_open,
+    price_band: restaurant.price_band,
+    status
+  };
+}
+
+function toDishResponse(dish, etaMinutes) {
+  const result = {
+    id: dish.id,
+    restaurant_id: dish.restaurant_id,
+    name: dish.name,
+    veg_type: dish.veg_type,
+    jain_friendly: dish.jain_friendly,
+    spice_level: dish.spice_level,
+    allergens: dish.allergens,
+    price: dish.price,
+    prep_minutes: dish.prep_minutes,
+    rating: dish.rating
+  };
+
+  if (etaMinutes !== undefined) result.eta_minutes = etaMinutes;
+  return result;
+}
+
 export function createRestaurantsRouter({
   RestaurantModel = Restaurant,
   DishModel = Dish,
@@ -119,20 +153,13 @@ export function createRestaurantsRouter({
       }).lean();
 
       return response.status(200).json({
-        restaurant: {
-          id: restaurant.id,
-          name: restaurant.name,
-          city: restaurant.city,
-          cuisine: restaurant.cuisine,
-          lat: restaurant.lat,
-          lng: restaurant.lng,
-          rating: restaurant.rating,
-          open_hours: restaurant.open_hours,
-          is_open: restaurant.is_open,
-          price_band: restaurant.price_band,
-          status: getRestaurantStatus(restaurant, clock)
-        },
-        dishes: dishes.sort((left, right) => left.id.localeCompare(right.id))
+        restaurant: toRestaurantResponse(
+          restaurant,
+          getRestaurantStatus(restaurant, clock)
+        ),
+        dishes: dishes
+          .sort((left, right) => left.id.localeCompare(right.id))
+          .map((dish) => toDishResponse(dish))
       });
     } catch (error) {
       return next(error);
@@ -192,19 +219,23 @@ export function createRestaurantsRouter({
         if (query.maxEta !== undefined && etaMinutes > query.maxEta) continue;
 
         const restaurantDishes = dishesByRestaurant.get(dish.restaurant_id) || [];
-        restaurantDishes.push({ ...dish, eta_minutes: etaMinutes });
+        restaurantDishes.push(toDishResponse(dish, etaMinutes));
         dishesByRestaurant.set(dish.restaurant_id, restaurantDishes);
       }
 
       const results = matchingRestaurants
         .filter((restaurant) => dishesByRestaurant.has(restaurant.id))
-        .map((restaurant) => ({
-          ...restaurant,
-          status: getRestaurantStatus(restaurant, clock),
-          dishes: dishesByRestaurant
+        .map((restaurant) => {
+          const status = getRestaurantStatus(restaurant, clock);
+          const restaurantDishes = dishesByRestaurant
             .get(restaurant.id)
-            .sort((left, right) => left.id.localeCompare(right.id))
-        }));
+            .sort((left, right) => left.id.localeCompare(right.id));
+
+          return {
+            ...toRestaurantResponse(restaurant, status),
+            dishes: restaurantDishes
+          };
+        });
 
       return response.status(200).json(results);
     } catch (error) {

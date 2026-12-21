@@ -13,9 +13,9 @@ Twiggy Genie is an Express API backed by MongoDB and seeded from `data/twiggy_ge
 - `maxEta`: maximum dish ETA in minutes (inclusive).
 - `lat` and `lng`: destination coordinates; provide both or neither.
 
-The route returns restaurants in the requested city that have at least one dish passing all supplied dish filters. Each result includes its dataset fields, `status` (`open` or `closed`, calculated from `is_open` and `open_hours`), and the matching dishes with `eta_minutes`. Restaurant cuisine and rating filters apply to the restaurant; vegetarian, price, and ETA filters apply to each dish. Closed restaurants remain listed but are marked closed.
+The route returns restaurants in the requested city that have at least one dish passing all supplied dish filters. Each result includes an explicit set of restaurant fields (excluding `description` and MongoDB `_id`), `status` (`open` or `closed`, calculated from `is_open` and `open_hours`), and matching dishes with `eta_minutes` (excluding MongoDB `_id`). Restaurant cuisine and rating filters apply to the restaurant; vegetarian, price, and ETA filters apply to each dish. Closed restaurants remain listed but are marked closed.
 
-`GET /restaurants/:id/menu` returns the restaurant's menu and an open/closed `status` calculated from `is_open` and `open_hours`. Its restaurant summary deliberately excludes `description`.
+`GET /restaurants/:id/menu` returns the restaurant's menu and an open/closed `status` calculated from `is_open` and `open_hours`. Its restaurant summary deliberately excludes `description` and MongoDB `_id`; menu dishes omit MongoDB `_id`.
 
 ### Restaurant availability
 
