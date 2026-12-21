@@ -30,6 +30,16 @@ The named constants in `src/routes/restaurants.js` define the ETA calculation:
 - `MINUTES_PER_HOUR = 60`; travel minutes are rounded up before adding the dish's `prep_minutes`.
 - `DEFAULT_DESTINATION_STRATEGY = 'city-average'`: if `lat` and `lng` are omitted, use the arithmetic mean of all restaurant coordinates in the requested city.
 
+## Cart service
+
+`src/services/cart.js` exports `addToCart(userId, dishId, quantity, options)` and `viewCart(userId)` for internal service use; these functions are not mounted as HTTP routes. The cart is isolated by user and can contain dishes from only one restaurant. Adding items checks the user's diet and allergens, saved cart exclusions, and current restaurant status. A closed restaurant cannot receive new items.
+
+`mode` defaults to `add` and increments quantity. `mode: 'set'` replaces quantity; setting it to `0` removes the item. `excludeAllergens` is normalized and accumulated on the cart, so later calls cannot silently remove earlier exclusions.
+
+When an exclusion conflicts with existing items, it is saved, the requested item change is not applied, and the error names the conflicting items. Cart views include these conflicts; `set` quantity `0` remains available to remove them.
+
+Dish prices are always read from the database when calculating cart totals; only dish IDs and quantities are stored. A saved `maxTotal` overrides the user's profile budget. Supplying a new positive `maxTotal` replaces the saved value; omitting it keeps the saved value. The profile budget applies when no cart limit is saved, and the saved limit is cleared when the cart is emptied. Cart views include the restaurant status, current unit and line prices, exclusions, `maxTotal`, conflicts, subtotal, and total.
+
 ## Development
 
 - `npm run dev` starts the server in watch mode.

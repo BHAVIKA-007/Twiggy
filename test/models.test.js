@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { connectDB } from '../src/db.js';
+import Cart from '../src/models/cart.js';
 import Dish from '../src/models/dish.js';
 import Restaurant from '../src/models/restaurant.js';
+import User from '../src/models/user.js';
 
 const restaurants = JSON.parse(
   await readFile(new URL('../data/twiggy_genie_v1/restaurants.json', import.meta.url), 'utf8')
@@ -59,6 +61,82 @@ test('restaurant model maps and validates every dataset row', async () => {
 
 test('dish model maps and validates every dataset row', async () => {
   await assertDatasetMapsToModel(Dish, dishes, 'dish');
+});
+
+test('user model defines and validates the user policy fields', async () => {
+  const fields = Object.keys(User.schema.paths)
+    .filter((field) => field !== '_id' && field !== '__v')
+    .sort();
+
+  assert.deepEqual(fields, ['address', 'allergens', 'budget', 'city', 'diet']);
+  assert.equal(User.schema.path('diet').instance, 'String');
+  assert.deepEqual(User.schema.path('diet').enumValues, [
+    'veg',
+    'jain',
+    'eggetarian',
+    'nonveg'
+  ]);
+  assert.equal(User.schema.path('allergens').instance, 'Array');
+  assert.equal(User.schema.path('allergens').getEmbeddedSchemaType().instance, 'String');
+  assert.equal(User.schema.path('budget').instance, 'Number');
+  assert.equal(User.schema.path('city').instance, 'String');
+  assert.equal(User.schema.path('address').instance, 'String');
+
+  await new User({
+    diet: 'veg',
+    budget: 500,
+    city: 'Bengaluru',
+    address: '12 Example Road'
+  }).validate();
+  await assert.rejects(
+    new User({
+      diet: 'unknown',
+      budget: 500,
+      city: 'Bengaluru',
+      address: '12 Example Road'
+    }).validate()
+  );
+});
+
+test('cart model stores one user cart with dish quantities and allergen exclusions', async () => {
+  const fields = Object.keys(Cart.schema.paths)
+    .filter((field) => field !== '_id' && field !== '__v')
+    .sort();
+
+  assert.deepEqual(fields, [
+    'excludeAllergens',
+    'items',
+    'maxTotal',
+    'restaurantId',
+    'userId'
+  ]);
+  assert.equal(Cart.schema.path('userId').instance, 'ObjectId');
+  assert.equal(Cart.schema.path('restaurantId').instance, 'String');
+  assert.equal(Cart.schema.path('maxTotal').instance, 'Number');
+  assert.equal(Cart.schema.path('items').instance, 'Array');
+  assert.equal(Cart.schema.path('excludeAllergens').instance, 'Array');
+  assert.equal(Cart.schema.path('userId').options.unique, true);
+
+  const validCart = new Cart({
+    userId: new User()._id,
+    restaurantId: 'R001',
+    maxTotal: 600,
+    items: [{ dishId: 'D0001', quantity: 2 }],
+    excludeAllergens: ['peanut']
+  });
+  await validCart.validate();
+  await assert.rejects(
+    new Cart({
+      userId: new User()._id,
+      items: [{ dishId: 'D0001', quantity: 0 }]
+    }).validate()
+  );
+  await assert.rejects(
+    new Cart({
+      userId: new User()._id,
+      maxTotal: 0
+    }).validate()
+  );
 });
 
 test('connectDB requires a MongoDB URI', () => {
