@@ -36,3 +36,41 @@ The named constants in `src/routes/restaurants.js` define the ETA calculation:
 - `npm start` starts the server.
 - `npm run seed` validates and upserts the dataset by ID.
 - `npm test` runs the Node.js test suite.
+
+## Deploy manually to Render with MongoDB Atlas
+
+The app reads the port from `process.env.PORT` (with a local fallback of `3000`) and connects using `MONGODB_URI`. The server binds to `0.0.0.0`, as required for a Render web service.
+
+### MongoDB Atlas
+
+1. Create or select an Atlas project and cluster. Choose Singapore for the cluster region when available (AWS `ap-southeast-1`).
+2. Under **Database Access**, create a database user with `readWrite` access to the `twiggy_genie` database. Keep the username and password private.
+3. Under **Network Access**, add the Render service's outbound IP ranges after creating the Render service (steps below). Do not use `0.0.0.0/0`.
+4. In the Atlas cluster's **Connect → Drivers** panel, copy the connection URI. Use the `twiggy_genie` database name in the URI and URL-encode reserved characters in the database user's password.
+
+### Render Web Service
+
+1. Push the project to a Git provider repository and open the Render Dashboard.
+2. Select **New → Web Service**, connect the repository, and configure:
+   - **Runtime:** Node
+   - **Region:** Singapore
+   - **Build Command:** `npm ci`
+   - **Start Command:** `npm start`
+   - **Health Check Path:** `/health`
+3. Add the required environment variable:
+   - `MONGODB_URI`: the Atlas driver URI from the prior section. Enter it in Render's environment settings as a secret; do not put it in source control, README files, or logs.
+4. `PORT` is supplied by Render; do not hard-code or set it to a fixed value. The app uses `process.env.PORT`.
+5. After the service is created, open its **Connect → Outbound** panel. Add every listed CIDR range to the Atlas project's **Network Access** IP access list. Render may begin its first deploy before the allowlist is updated; once Atlas access is configured, trigger **Manual Deploy → Deploy latest commit** if needed.
+6. Seed a new Atlas database before checking search results. Run `npm run seed` from this repository with `MONGODB_URI` temporarily set to the Atlas URI in the ignored local `.env` file, and allow your development machine's current IP in Atlas while seeding. Remove that temporary IP access entry afterward if it is no longer needed. Never commit or share the URI.
+7. Wait for the Render deploy and `/health` check to succeed. This repository has not been deployed or verified on Render.
+
+After you provide the live Render URL, verify it with both requests (using a city present in the dataset):
+
+```text
+GET https://<your-service>.onrender.com/health
+GET https://<your-service>.onrender.com/restaurants?city=Bengaluru
+```
+
+Do not treat deployment as verified until both live requests have been called and return the expected responses.
+
+Official references: [Render web services](https://render.com/docs/web-services), [Render regions](https://render.com/docs/regions), [Render outbound IP addresses](https://render.com/docs/outbound-ip-addresses), [Render health checks](https://render.com/docs/health-checks), [Atlas IP access list](https://www.mongodb.com/docs/atlas/security/ip-access-list/), and [Atlas driver connection](https://www.mongodb.com/docs/atlas/driver-connection/).

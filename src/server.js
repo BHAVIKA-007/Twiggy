@@ -6,6 +6,6 @@ const port = process.env.PORT || 3000;
 
 await connectDB();
 
-app.listen(port, () => {
+app.listen(port, '0.0.0.0', () => {
   console.log(`Twiggy Genie listening on port ${port}`);
 });
