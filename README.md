@@ -23,12 +23,12 @@ Both restaurant endpoints use the shared `getRestaurantStatus` function in `src/
 
 ### ETA assumptions
 
-The named constants in `src/routes/restaurants.js` define the ETA calculation:
+The shared helpers in `src/services/delivery-eta.js` define the ETA calculation:
 
 - `EARTH_RADIUS_KM = 6371`, with Haversine straight-line distance.
 - `TRAVEL_SPEED_KMH = 20`.
 - `MINUTES_PER_HOUR = 60`; travel minutes are rounded up before adding the dish's `prep_minutes`.
-- `DEFAULT_DESTINATION_STRATEGY = 'city-average'`: if `lat` and `lng` are omitted, use the arithmetic mean of all restaurant coordinates in the requested city.
+- When destination coordinates are absent, use the arithmetic mean of all restaurant coordinates in the requested city.
 
 ## Cart service
 
@@ -39,6 +39,18 @@ The named constants in `src/routes/restaurants.js` define the ETA calculation:
 When an exclusion conflicts with existing items, it is saved, the requested item change is not applied, and the error names the conflicting items. Cart views include these conflicts; `set` quantity `0` remains available to remove them.
 
 Dish prices are always read from the database when calculating cart totals; only dish IDs and quantities are stored. A saved `maxTotal` overrides the user's profile budget. Supplying a new positive `maxTotal` replaces the saved value; omitting it keeps the saved value. The profile budget applies when no cart limit is saved, and the saved limit is cleared when the cart is emptied. Cart views include the restaurant status, current unit and line prices, exclusions, `maxTotal`, conflicts, subtotal, and total.
+
+## Order service
+
+`src/services/order.js` exports `previewOrder(userId)` and `placeOrder(userId, confirmationId, options)` for internal use; there are no order HTTP routes yet. Preview rechecks current dish policy, saved exclusions, restaurant status, database prices, and the effective cart limit. It returns a random confirmation ID, total, ETA, destination, and an expiry five minutes after preview.
+
+The confirmation is bound to the user and a fingerprint of their profile, cart contents, current prices, restaurant, and ETA inputs. Placement rechecks the same rules and atomically claims the unused, unexpired confirmation in MongoDB. Changed carts or prices invalidate it. Totals above ₹2000 require `confirmHighValue: true`; exactly ₹2000 does not. A successful order is created with status `PLACED`, then cart items, restaurant ID, and `maxTotal` are cleared. Saved allergen exclusions remain. If two different previews race on the same cart, only one cart compare-and-set can succeed; the provisional order from a losing placement is deleted.
+
+Order destination uses the city-average coordinates of all restaurants in the user's profile city, matching search's no-coordinate fallback; the profile address is not geocoded. Each dish ETA uses the shared search formula (prep time plus rounded Haversine travel time at 20 km/h). Order ETA is the maximum item ETA, since the order is ready when its slowest item is ready.
+
+`trackOrder(userId, orderId)` returns only an order owned by that user and calculates its live status from `createdAt`, `etaMinutes`, and the service's injectable clock. The assumed milestones are fractions of the ETA elapsed since `createdAt`: `PLACED` from 0% to under 10%, `ACCEPTED` from 10% to under 20%, `PREPARING` from 20% to under 70%, `OUT_FOR_DELIVERY` from 70% to under 100%, and `DELIVERED` at 100% or later. Each exact boundary advances to the next status; a zero-ETA order is delivered at creation. These fractions are named constants in the service, and status progression does not require a background job.
+
+`cancelOrder(userId, orderId)` atomically sets `CANCELLED` and `cancelledAt` only while the same clock places the order in `PLACED` or `ACCEPTED`. The update also checks the time-derived cutoff in MongoDB, so a concurrent state change cannot make an ineligible cancellation succeed. `CANCELLED` is terminal and does not advance with elapsed time.
 
 ## Development
 

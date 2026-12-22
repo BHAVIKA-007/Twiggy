@@ -4,6 +4,8 @@ import test from 'node:test';
 import { connectDB } from '../src/db.js';
 import Cart from '../src/models/cart.js';
 import Dish from '../src/models/dish.js';
+import Order from '../src/models/order.js';
+import OrderConfirmation from '../src/models/order-confirmation.js';
 import Restaurant from '../src/models/restaurant.js';
 import User from '../src/models/user.js';
 
@@ -137,6 +139,54 @@ test('cart model stores one user cart with dish quantities and allergen exclusio
       maxTotal: 0
     }).validate()
   );
+});
+
+test('order models validate snapshots and confirmation single-use fields', async () => {
+  const userId = new User()._id;
+  const order = new Order({
+    userId,
+    confirmationId: 'confirmation-id',
+    restaurantId: 'R001',
+    restaurantName: 'Test Restaurant',
+    items: [
+      {
+        dishId: 'D0001',
+        name: 'Test dish',
+        quantity: 1,
+        unitPrice: 2000,
+        lineTotal: 2000
+      }
+    ],
+    city: 'Bengaluru',
+    deliveryAddress: '1 Test Road',
+    destination: { city: 'Bengaluru', lat: 13, lng: 77.6 },
+    total: 2000,
+    etaMinutes: 25,
+    status: 'PLACED',
+    createdAt: new Date()
+  });
+  await order.validate();
+  assert.deepEqual(Order.schema.path('status').enumValues, [
+    'PLACED',
+    'ACCEPTED',
+    'PREPARING',
+    'OUT_FOR_DELIVERY',
+    'DELIVERED',
+    'CANCELLED'
+  ]);
+  assert.equal(Order.schema.path('confirmationId').options.unique, true);
+  order.status = 'CANCELLED';
+  order.cancelledAt = new Date();
+  await order.validate();
+
+  const confirmation = new OrderConfirmation({
+    confirmationId: 'confirmation-id',
+    userId,
+    cartFingerprint: 'fingerprint',
+    expiresAt: new Date(Date.now() + 300000)
+  });
+  await confirmation.validate();
+  assert.equal(OrderConfirmation.schema.path('confirmationId').options.unique, true);
 });
 
 test('connectDB requires a MongoDB URI', () => {
