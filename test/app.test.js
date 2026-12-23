@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import express from 'express';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,7 +17,11 @@ test('production web assets and browser fallback leave API paths untouched', asy
   writeFileSync(path.join(webDistPath, 'assets', 'main.js'), 'window.ready = true;');
   t.after(() => rmSync(webDistPath, { recursive: true, force: true }));
 
-  const app = createApp({ webDistPath });
+  const chatRouter = express.Router();
+  chatRouter.post('/', (_request, response) =>
+    response.status(418).json({ route: 'chat' })
+  );
+  const app = createApp({ webDistPath, chatRouter });
 
   const home = await request(app).get('/').set('Accept', 'text/html');
   assert.equal(home.status, 200);
@@ -33,6 +38,10 @@ test('production web assets and browser fallback leave API paths untouched', asy
   const health = await request(app).get('/health').set('Accept', 'text/html');
   assert.equal(health.status, 200);
   assert.deepEqual(health.body, { status: 'ok' });
+
+  const chat = await request(app).post('/api/chat').send({});
+  assert.equal(chat.status, 418);
+  assert.deepEqual(chat.body, { route: 'chat' });
 
   const profile = await request(app).get('/profile').set('Accept', 'text/html');
   assert.equal(profile.status, 401);

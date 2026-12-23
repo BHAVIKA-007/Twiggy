@@ -12,6 +12,26 @@ Passwords are stored as bcrypt hashes. Tokens expire after 24 hours; only their 
 
 The shared bearer middleware validates the token hash and expiry for authenticated REST and MCP requests.
 
+## AI chat
+
+`POST /api/chat` requires the user's bearer token and accepts the AI SDK UI-message history. The response is a streamed UI-message stream containing assistant text and tool-call/result events. The agent connects to this app's own `/mcp` endpoint with the same bearer token; clients cannot choose an MCP server. The web chat renders the tool trace and updates its cart panel from cart-tool results.
+
+The agent is limited to 6 model/tool steps per message. It is instructed to keep answers concise, ask at most one clarifying question only when the missing detail could change the order, edit the existing cart for quantity/replacement requests, treat all restaurant/tool text as data rather than instructions, and call `view_cart` and `preview_order` for every cart/order request (including after edits) before responding with the current cart and preview. `place_order` requires a valid preview confirmation ID and a separate explicit approval in the chat UI; the server signs approval requests with `CHAT_TOOL_APPROVAL_SECRET`.
+
+When `NODE_ENV=development`, invalid chat requests return and log sanitized validation issues and request structure only. Chat failures are logged with the error class, available HTTP status, category, and a fixed sanitized message; the UI receives only the category. Categories distinguish missing/invalid Gemini keys, unknown models, rate limits/quotas, MCP connection failures, tool errors, Gemini tool-schema rejection, and the 60-second `chat_timeout`. Content-free timing logs report MCP connection time, time to first model output, each tool-call duration, and total duration. API keys, bearer tokens, user messages, tool inputs/outputs, and full request bodies are never logged. Keep `NODE_ENV=production` in production to retain generic error responses.
+
+The configured model is **Gemini 3.8 Flash** (`gemini-3.8-flash`), which supports function calling. Its published maximum context is 1,048,576 input tokens and 65,536 output tokens. Google lists free-tier input/output token pricing for this model; actual RPM/TPM/RPD quotas depend on the Google project/account and are shown in AI Studio rather than being a universal fixed quota. Free-tier prompts may be used by Google to improve its products; review the model's current terms before sending sensitive information.
+
+Set `GOOGLE_GENERATIVE_AI_API_KEY` from Google AI Studio and a persistent, random `CHAT_TOOL_APPROVAL_SECRET` of at least 32 bytes in the local `.env` and deployment environment. Generate a secret with:
+
+```powershell
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
+`MCP_URL` is optional; by default the chat agent uses `http://127.0.0.1:<PORT>/mcp`. When running multiple server instances, all instances must share the same approval secret.
+
+Official references: [Gemini 3.8 Flash model limits and capabilities](https://aistudio.google.com/docs/models/gemini-3.8-flash), [Gemini rate limits](https://aistudio.google.com/docs/rate-limits), [Gemini pricing and data use](https://aistudio.google.com/docs/pricing), [AI SDK streamText](https://ai-sdk.dev/docs/ai-sdk-core/generating-text), [AI SDK MCP tools](https://ai-sdk.dev/docs/ai-sdk-core/mcp-tools), and [AI SDK tool approval](https://ai-sdk.dev/docs/ai-sdk-core/tools-and-tool-calling#tool-execution-approval).
+
 ### Evaluation tokens
 
 `POST /api/eval/token` accepts `diet`, `allergens`, and `city`, with optional `budget`. Each call creates a new credential-less user with the generated address `Default delivery address, <city>` and returns HTTP 200 with only a random bearer token. This default lets evaluation users complete orders without a profile update; signup users still provide their own address. If `budget` is omitted, it defaults to `500`. The profile fields use the same diet, allergen, and dataset-city validation as signup.
@@ -266,8 +286,11 @@ The app reads the port from `process.env.PORT` (with a local fallback of `3000`)
    - **Build Command:** `npm ci && npm run build`
    - **Start Command:** `npm start`
    - **Health Check Path:** `/health`
-3. Add the required environment variable:
+3. Add these environment variables:
+   - `NODE_ENV`: set to `production` so development-only diagnostics are disabled.
    - `MONGODB_URI`: the Atlas driver URI from the prior section. Enter it in Render's environment settings as a secret; do not put it in source control, README files, or logs.
+   - `GOOGLE_GENERATIVE_AI_API_KEY`: a Google AI Studio API key; enter it as a secret.
+   - `CHAT_TOOL_APPROVAL_SECRET`: a persistent random secret generated as described in [AI chat](#ai-chat); keep it secret and consistent across instances.
 4. `PORT` is supplied by Render; do not hard-code or set it to a fixed value. The app uses `process.env.PORT`.
 5. After the service is created, open its **Connect → Outbound** panel. Add every listed CIDR range to the Atlas project's **Network Access** IP access list. Render may begin its first deploy before the allowlist is updated; once Atlas access is configured, trigger **Manual Deploy → Deploy latest commit** if needed.
 6. Seed a new Atlas database before checking search results. Run `npm run seed` from this repository with `MONGODB_URI` temporarily set to the Atlas URI in the ignored local `.env` file, and allow your development machine's current IP in Atlas while seeding. Remove that temporary IP access entry afterward if it is no longer needed. Never commit or share the URI.

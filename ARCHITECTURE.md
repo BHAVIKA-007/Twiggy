@@ -14,6 +14,16 @@
 
 Restaurant search is shared through `src/services/restaurant-search.js`. MCP search defaults to the authenticated user's city, filters dishes through `src/services/policy.js`, hides closed restaurants, and caps results at 10 restaurants and 3 dishes each. MCP menu responses apply the same dish policy. Restaurant serializers omit descriptions. Cart and order tools delegate to the existing user-scoped services, including the preview-confirmation requirement for placement.
 
+## AI chat
+
+`src/routes/chat.js` mounts authenticated `POST /api/chat`. It validates the UI-message history, connects to this application's `/mcp` using the request's bearer token, verifies the exact eight-tool contract, and passes those tools to AI SDK `streamText` with Gemini 3.8 Flash. The agent is capped at six model/tool steps per request and returns an AI SDK UI-message stream, including text and tool progress/results. The React chat renders that trace and derives its cart panel from cart-tool results.
+
+The system prompt treats restaurant and tool text as untrusted data, directs concise ordering behavior, limits clarification to one question only when needed to change the order, and requires cart viewing plus an order preview for each cart/order request, including after edits. `place_order` has AI SDK `needsApproval` enabled. Its approval request is HMAC-signed with `CHAT_TOOL_APPROVAL_SECRET` so a client cannot forge approval by editing submitted history; the UI presents explicit place/decline actions. The MCP order service separately validates the preview confirmation ID, so both user approval and a valid, unexpired confirmation are required.
+
+`GOOGLE_GENERATIVE_AI_API_KEY` and `CHAT_TOOL_APPROVAL_SECRET` are required for live chat. `MCP_URL` can override the default loopback `/mcp` URL; it is environment-only and is never accepted from the client. A shared approval secret is required across server instances. The model's published maximum context/output sizes are 1,048,576/65,536 tokens. Google does not publish one fixed RPM/TPM/RPD quota for all free-tier projects; active quotas are account/project-specific in AI Studio.
+
+Chat stream failures are categorized from AI SDK/Google error metadata and the request stage. MCP connection and tool errors are identified separately. Server logs contain only the error class, available HTTP status, category, and a fixed sanitized message; development responses expose the category without raw provider errors. Content-free timing logs record MCP setup, first model output, each tool call, and total duration. An overall 60-second deadline aborts MCP/model work and returns `chat_timeout` in development. API keys, bearer tokens, user messages, tool inputs/outputs, and request bodies are not logged.
+
 ## Cart
 
 `src/models/cart.js` stores one cart per user, keyed by the user's MongoDB ObjectId. Cart items persist only dish IDs and quantities; current dish records supply prices and policy data when `src/services/cart.js` adds or views items. The cart also stores its restaurant ID, cumulative allergen exclusions, and optional `maxTotal`.

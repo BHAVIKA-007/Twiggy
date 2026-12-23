@@ -1,4 +1,9 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import { useChat } from '@ai-sdk/react';
+import {
+  DefaultChatTransport,
+  lastAssistantMessageIsCompleteWithApprovalResponses
+} from 'ai';
 
 const TOKEN_KEY = 'twiggy_token';
 const DIETS = ['veg', 'jain', 'eggetarian', 'nonveg'];
@@ -238,15 +243,130 @@ function AuthScreen({ onAuthenticated }) {
   );
 }
 
-function ChatScreen({ onLogout }) {
+function getToolName(part) {
+  if (part.type === 'dynamic-tool') return part.toolName;
+  return part.type.startsWith('tool-') ? part.type.slice(5) : '';
+}
+
+function getCartFromMessages(messages) {
+  for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex -= 1) {
+    const parts = messages[messageIndex].parts;
+    for (let partIndex = parts.length - 1; partIndex >= 0; partIndex -= 1) {
+      const part = parts[partIndex];
+      const toolName = getToolName(part);
+      if (toolName === 'place_order' && part.state === 'output-available') {
+        return { items: [], total: 0 };
+      }
+      if (
+        ['view_cart', 'add_to_cart'].includes(toolName) &&
+        part.state === 'output-available' &&
+        part.output &&
+        Array.isArray(part.output.items) &&
+        typeof part.output.total === 'number'
+      ) {
+        return part.output;
+      }
+    }
+  }
+  return null;
+}
+
+function displayToolOutput(output) {
+  return typeof output === 'string'
+    ? output
+    : JSON.stringify(output, null, 2);
+}
+
+function ToolTrace({ part, addToolApprovalResponse }) {
+  const toolName = getToolName(part);
+  const label = toolName.replaceAll('_', ' ');
+
+  if (part.state === 'approval-requested' && toolName === 'place_order') {
+    return (
+      <div className="tool-trace approval-trace">
+        <strong>Confirm placing this order?</strong>
+        <div className="approval-actions">
+          <button
+            type="button"
+            onClick={() =>
+              addToolApprovalResponse({
+                id: part.approval.id,
+                approved: true
+              })
+            }
+          >
+            Place order
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              addToolApprovalResponse({
+                id: part.approval.id,
+                approved: false,
+                reason: 'The user declined to place the order.'
+              })
+            }
+          >
+            Keep editing
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  let detail = `Calling ${label}…`;
+  if (part.state === 'output-available') detail = 'Completed';
+  if (part.state === 'output-error') detail = part.errorText;
+  if (part.state === 'output-denied') detail = 'Approval declined';
+  if (part.state === 'approval-responded') {
+    detail = part.approval.approved ? 'Approved' : 'Approval declined';
+  }
+
+  return (
+    <details className="tool-trace">
+      <summary>
+        <strong>{label}</strong>
+        <span>{detail}</span>
+      </summary>
+      {part.input !== undefined && (
+        <pre>Input: {displayToolOutput(part.input)}</pre>
+      )}
+      {part.state === 'output-available' && (
+        <pre>Output: {displayToolOutput(part.output)}</pre>
+      )}
+    </details>
+  );
+}
+
+function ChatScreen({ token, onLogout }) {
   const [draft, setDraft] = useState('');
-  const [messages, setMessages] = useState([]);
+  const transport = useMemo(
+    () =>
+      new DefaultChatTransport({
+        api: '/api/chat',
+        headers: { Authorization: `Bearer ${token}` }
+      }),
+    [token]
+  );
+  const {
+    messages,
+    sendMessage: sendChatMessage,
+    addToolApprovalResponse,
+    status,
+    error,
+    clearError
+  } = useChat({
+    transport,
+    sendAutomaticallyWhen:
+      lastAssistantMessageIsCompleteWithApprovalResponses
+  });
+  const cart = getCartFromMessages(messages);
 
   function sendMessage(event) {
     event.preventDefault();
     const text = draft.trim();
-    if (!text) return;
-    setMessages((current) => [...current, { id: crypto.randomUUID(), text }]);
+    if (!text || status !== 'ready') return;
+    sendChatMessage({ text });
     setDraft('');
   }
 
@@ -274,19 +394,61 @@ function ChatScreen({ onLogout }) {
               <p className="empty-messages">Your conversation will appear here.</p>
             ) : (
               messages.map((message) => (
-                <p className="message-bubble" key={message.id}>{message.text}</p>
+                <article
+                  className={`message-entry ${message.role}`}
+                  key={message.id}
+                >
+                  {message.parts.map((part, index) => {
+                    if (part.type === 'text') {
+                      return (
+                        <p className="message-bubble" key={`${message.id}-${index}`}>
+                          {part.text}
+                        </p>
+                      );
+                    }
+                    if (
+                      part.type === 'dynamic-tool' ||
+                      part.type.startsWith('tool-')
+                    ) {
+                      return (
+                        <ToolTrace
+                          key={part.toolCallId}
+                          part={part}
+                          addToolApprovalResponse={addToolApprovalResponse}
+                        />
+                      );
+                    }
+                    return null;
+                  })}
+                </article>
               ))
             )}
           </div>
+          {status !== 'ready' && (
+            <p className="chat-status" role="status">
+              {status === 'error' ? 'The response stopped.' : 'Twiggy is thinking…'}
+            </p>
+          )}
+          {error && (
+            <p className="chat-error" role="alert">
+              {error.message}{' '}
+              <button type="button" onClick={clearError}>Dismiss</button>
+            </p>
+          )}
           <form className="composer" onSubmit={sendMessage}>
             <label className="visually-hidden" htmlFor="chat-message">Message</label>
             <input
               id="chat-message"
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
+              disabled={status !== 'ready'}
               placeholder="Type a message…"
             />
-            <button type="submit" aria-label="Send message" disabled={!draft.trim()}>
+            <button
+              type="submit"
+              aria-label="Send message"
+              disabled={!draft.trim() || status !== 'ready'}
+            >
               <span aria-hidden="true">↑</span>
             </button>
           </form>
@@ -298,16 +460,28 @@ function ChatScreen({ onLogout }) {
               <p className="eyebrow">YOUR PICKS</p>
               <h2 id="cart-title">Your cart</h2>
             </div>
-            <span className="cart-count">0</span>
+            <span className="cart-count">{cart?.items.length || 0}</span>
           </div>
-          <div className="empty-cart">
-            <div className="cart-illustration" aria-hidden="true">⌑</div>
-            <h3>Your cart is waiting</h3>
-            <p>Add a dish you love and it’ll show up here.</p>
-          </div>
+          {cart?.items.length ? (
+            <div className="cart-items" aria-live="polite">
+              {cart.restaurant?.name && <p>{cart.restaurant.name}</p>}
+              {cart.items.map((item) => (
+                <div className="cart-item" key={item.dishId}>
+                  <span>{item.quantity} × {item.name}</span>
+                  <strong>₹{item.lineTotal}</strong>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="empty-cart">
+              <div className="cart-illustration" aria-hidden="true">⌑</div>
+              <h3>Your cart is waiting</h3>
+              <p>Add a dish you love and it’ll show up here.</p>
+            </div>
+          )}
           <div className="cart-total">
             <span>Total</span>
-            <strong>₹0</strong>
+            <strong>₹{cart?.total || 0}</strong>
           </div>
         </aside>
       </div>
@@ -326,7 +500,7 @@ export default function App() {
   }
 
   return token ? (
-    <ChatScreen onLogout={logout} />
+    <ChatScreen token={token} onLogout={logout} />
   ) : (
     <AuthScreen onAuthenticated={setToken} />
   );
