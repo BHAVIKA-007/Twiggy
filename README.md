@@ -18,7 +18,7 @@ The shared bearer middleware validates the token hash and expiry for authenticat
 
 The Genie human-confirmation gate is a chat feature, enforced by the server rather than the prompt. It requires the latest preview in that conversation from an earlier request, the exact unexpired preview ID, and an unchanged cart. A fresh affirmative user message can approve orders up to ₹2000; larger Genie orders require the Confirm button showing the preview total and a short-lived server token from `/api/chat/order-approval`. The model cannot provide that token or set the high-value flag on the user's behalf. Genie approvals expire and are single-use. The chat route does not expose the public MCP `place_order` executor to the model; it replaces it with a gated local tool that calls the order service only after approval.
 
-When `NODE_ENV=development`, invalid chat requests return and log sanitized validation issues and request structure only. Chat failures are logged with the error class, available HTTP status, category, model name when applicable, and a fixed sanitized message; the UI receives only the category. Categories distinguish missing/invalid Gemini keys, unknown models, rate limits/quotas, provider unavailability, MCP connection failures, tool errors, Gemini tool-schema rejection, and the 30-second `chat_timeout`. The model's first output must arrive within 10 seconds; otherwise that attempt is aborted and treated as provider unavailability. On provider HTTP 503 / `ServiceUnavailable` or first-output timeout, the route retries once after one second. If it remains unavailable before model output starts, the route tries the fallback model; it never switches models after output begins. Chat requests set Google's thinking level to `low`. Content-free timing logs report MCP connection time, model retry/fallback category and name, time to first model output, each tool-call duration, and total duration. API keys, bearer tokens, user messages, tool inputs/outputs, and full request bodies are never logged. Keep `NODE_ENV=production` in production to retain generic error responses.
+When `NODE_ENV=development`, invalid chat requests return and log sanitized validation issues and request structure only. Chat failures are logged with the error class, available HTTP status, category, model name when applicable, and a fixed sanitized message; the UI receives only the category. Categories distinguish missing/invalid Gemini keys, unknown models, rate limits/quotas, provider unavailability, MCP connection failures, tool errors, Gemini tool-schema rejection, and the configured overall `chat_timeout`. The model's first output must arrive within 10 seconds on every model step; otherwise that attempt is aborted and treated as provider unavailability. On provider HTTP 503 / `ServiceUnavailable` or first-output timeout, the route retries once after one second. If it remains unavailable before model output starts, the route tries the fallback model; it never switches models after output begins. Chat requests set Google's thinking level to `low` and reply in the user's language, including Roman-script Hinglish, without changing diet, allergen, budget, or confirmation rules. Content-free timing logs report MCP connection time, model retry/fallback category and name, time to first model output, each tool-call duration, and total duration. API keys, bearer tokens, user messages, tool inputs/outputs, and full request bodies are never logged. Keep `NODE_ENV=production` in production to retain generic error responses.
 
 The primary model defaults to **Gemini 3.8 Flash** (`gemini-3.8-flash`), which supports function calling; override it with `GEMINI_MODEL`. Its published maximum context is 1,048,576 input tokens and 65,536 output tokens. Google lists free-tier input/output token pricing for this model; actual RPM/TPM/RPD quotas depend on the Google project/account and are shown in AI Studio rather than being a universal fixed quota. The fallback defaults to **Gemini 3.5 Flash-Lite** (`gemini-3.5-flash-lite`), which Google lists as supporting function calling and free-tier input/output. Override it with `GEMINI_FALLBACK_MODEL` if needed. Free-tier prompts may be used by Google to improve its products; review the model's current terms before sending sensitive information.
 
@@ -28,13 +28,39 @@ Set `GOOGLE_GENERATIVE_AI_API_KEY` from Google AI Studio and a persistent, rando
 node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 ```
 
-`MCP_URL` is optional; by default the chat agent uses `http://127.0.0.1:<PORT>/mcp`. `GEMINI_MODEL` is optional; its default is `gemini-3.8-flash`. `GEMINI_FALLBACK_MODEL` is optional; its default is `gemini-3.5-flash-lite`. The first-output timeout is 10 seconds and the overall chat timeout is 30 seconds. When running multiple server instances, all instances must share the same approval secret.
+`MCP_URL` is optional; by default the chat agent uses `http://127.0.0.1:<PORT>/mcp`. `GEMINI_MODEL` is optional; its default is `gemini-3.8-flash`. `GEMINI_FALLBACK_MODEL` is optional; its default is `gemini-3.5-flash-lite`. `CHAT_TIMEOUT_MS` sets the overall request deadline (default `90000` ms); `CHAT_FIRST_OUTPUT_TIMEOUT_MS` sets the first-output deadline for each model step (default `10000` ms). Both must be positive integers. When running multiple server instances, all instances must share the same approval secret.
 
 Official references: [Gemini 3.8 Flash model limits and capabilities](https://aistudio.google.com/docs/models/gemini-3.8-flash), [Gemini 3.5 Flash-Lite capabilities and pricing](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite), [Gemini rate limits](https://ai.google.dev/gemini-api/docs/rate-limits), [Gemini pricing and data use](https://ai.google.dev/gemini-api/docs/pricing), [AI SDK streamText](https://ai-sdk.dev/docs/ai-sdk-core/generating-text), [AI SDK MCP tools](https://ai-sdk.dev/docs/ai-sdk-core/mcp-tools), and [AI SDK tool approval](https://ai-sdk.dev/docs/ai-sdk-core/tools-and-tool-calling#tool-execution-approval).
 
 ### Evaluation tokens
 
 `POST /api/eval/token` accepts `diet`, `allergens`, and `city`, with optional `budget`. Each call creates a new credential-less user with the generated address `Default delivery address, <city>` and returns HTTP 200 with only a random bearer token. This default lets evaluation users complete orders without a profile update; signup users still provide their own address. If `budget` is omitted, it defaults to `500`. The profile fields use the same diet, allergen, and dataset-city validation as signup.
+
+## Run agent evaluations
+
+Start Twiggy Genie with its MongoDB connection and chat provider configuration, then run the evaluator from a shell where `MONGODB_URI` is available. The evaluator itself does not load `.env` or call the model provider; it creates each user through `POST /api/eval/token`, sends messages to the real `POST /api/chat` route, and reads that user's persisted orders/dishes for scoring.
+
+```powershell
+$env:EVAL_BASE_URL = 'http://localhost:3000'
+npm run eval -- -- --limit 25 --billing-tier free
+```
+
+By default the runner evaluates the 40 English cases and the five cases in `evals/hinglish.json`. Use `--ids 1,2,3` to select intent IDs (Hinglish IDs are `hi-1` through `hi-5`), or `--limit N` to cap the selected set. It paces API requests and retries HTTP 429/503 responses. A streamed provider 429/503 is retried only when no model output or tool action has started, to avoid replaying cart/order mutations.
+
+The runner writes `evals/results.json` and `evals/summary.md`. Re-running resumes from the results file: completed results with the same intent content are skipped, while errored, timed-out, and changed intents are retried. Timed-out intents are reported separately as `timed out`, with the number of tool calls reached; timed-out and errored intents are excluded from task-success and latency percentiles. The summary includes task success rate, safety violations, average tool calls, p50/p95 summed chat-response latency (excluding deliberate pacing and token creation), token usage, and per-intent results.
+
+The evaluator cannot change the environment of an already-running or remote server. To give its target server the 90-second chat limit, set `CHAT_TIMEOUT_MS` in that server process's environment before startup (or in the hosting provider's environment settings), then restart/redeploy it. For a local PowerShell server, for example:
+
+```powershell
+$env:CHAT_TIMEOUT_MS = '90000'
+npm start
+```
+
+Set `CHAT_FIRST_OUTPUT_TIMEOUT_MS` the same way if you need to change the per-step first-output deadline.
+
+Constraint checks backed by persisted order data, tool results, and `src/services/policy.js` are labeled `automatic`. Natural-language refusal/alternative, clarification, and prompt-injection interpretation checks are labeled `heuristic`. Unknown or missing model usage is not guessed; usage metadata is opt-in for the authenticated evaluation request and contains model name and token counts only.
+
+The API does not reveal whether a request was served under a free or paid account tier. Choose `--billing-tier free`, `--billing-tier paid`, or set `EVAL_BILLING_TIER`; the default `unknown` avoids assuming. Free tier reports actual cost as **₹0**. Paid estimates use the published Standard per-million-token prices and the recorded model name: Gemini 3.8 Flash is $0.75 input / $3.75 output through December 31, 2026, then $1.50 / $7.50 from January 1, 2027; Gemini 3.5 Flash-Lite is $0.30 / $2.50. Cached input uses the published cached-input rate. Pricing excludes any unreported failed-attempt usage and cannot estimate an unrecognized model. See [Google's Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing) and the [Gemini 3.8 Flash pricing page](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash#pricing).
 
 ## MCP tools
 
@@ -259,6 +285,7 @@ Order destination uses the city-average coordinates of all restaurants in the us
 - `npm run build` builds the React app into `web/dist`. `npm start` serves that build at `/` and supports browser-page routes; API paths continue to be handled by Express.
 - `npm start` starts the server.
 - `npm run seed` validates and upserts the dataset by ID.
+- `npm run eval -- -- --limit 25` runs the agent evaluation against a running server.
 - `npm test` runs the Node.js test suite.
 
 ## Deploy manually to Render with MongoDB Atlas

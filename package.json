@@ -9,6 +9,7 @@
     "build": "vite build",
     "start": "node src/server.js",
     "seed": "node src/seed.js",
+    "eval": "node evals/run.js",
     "test": "node --test"
   },
   "dependencies": {

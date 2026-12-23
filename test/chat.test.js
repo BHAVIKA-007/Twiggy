@@ -11,6 +11,7 @@ import {
 } from '@modelcontextprotocol/client';
 import { createMcpRouter } from '../src/routes/mcp.js';
 import {
+  CHAT_SYSTEM_PROMPT,
   CHAT_TIMEOUT_MS,
   FIRST_OUTPUT_TIMEOUT_MS,
   createChatRouter
@@ -396,6 +397,34 @@ test('authenticated chat streams mocked model text', async (t) => {
   assert.match(timingLog, /"event":"first_model_token"/);
   assert.match(timingLog, /"event":"total"/);
   assert.doesNotMatch(timingLog, /PRIVATE_|chat-test-token/);
+});
+
+test('evaluation requests receive model usage metadata from the fake model stream', async (t) => {
+  const mcpUrl = await startMcpServer(t);
+  const model = new MockLanguageModelV3({
+    doStream: createStream(textChunks('Evaluation response.'))
+  });
+  const response = await request(createChatApp({ mcpUrl, model }))
+    .post('/api/chat')
+    .set('Authorization', `Bearer ${token}`)
+    .set('x-twiggy-eval-metrics', '1')
+    .send(uiChatRequest([userMessage('fixture only')]));
+
+  assert.equal(response.status, 200);
+  const events = response.text
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('data: ') && line !== 'data: [DONE]')
+    .map((line) => JSON.parse(line.slice(6)));
+  const finish = events.find((event) => event.type === 'finish');
+  assert.deepEqual(finish?.messageMetadata.twiggyEval, {
+    modelName: model.modelId,
+    inputTokens: 3,
+    outputTokens: 5,
+    totalTokens: 8,
+    inputTokenDetails: {
+      noCacheTokens: 3
+    }
+  });
 });
 
 test('chat uses the GEMINI_MODEL environment override', async (t) => {
@@ -1368,9 +1397,118 @@ test('production chat errors remain generic and omit failure categories', async 
   assert.match(entries.join(' '), /"category":"rate_limit_or_quota"/);
 });
 
-test('chat uses a 30-second overall timeout', () => {
-  assert.equal(CHAT_TIMEOUT_MS, 30_000);
+test('chat uses configurable timeout defaults', () => {
+  assert.equal(CHAT_TIMEOUT_MS, 90_000);
   assert.equal(FIRST_OUTPUT_TIMEOUT_MS, 10_000);
+});
+
+test('system prompt requires the user language without changing policy', () => {
+  assert.ok(
+    CHAT_SYSTEM_PROMPT.includes(
+      "Reply in the user's language, including Hinglish written in Roman script; diet, allergen, budget, and confirmation rules never change with language."
+    )
+  );
+});
+
+test('chat reads the overall timeout from the server environment', async () => {
+  const previousTimeout = process.env.CHAT_TIMEOUT_MS;
+  const previousFirstOutputTimeout =
+    process.env.CHAT_FIRST_OUTPUT_TIMEOUT_MS;
+  let connectionSignal;
+  process.env.CHAT_TIMEOUT_MS = '25';
+  process.env.CHAT_FIRST_OUTPUT_TIMEOUT_MS = '10';
+
+  try {
+    const response = await postChat(
+      createChatApp({
+        model: new MockLanguageModelV3(),
+        createMcpClient: async ({ initializationOptions }) => {
+          connectionSignal = initializationOptions.signal;
+          return new Promise(() => {});
+        },
+        developmentMode: true
+      })
+    );
+
+    assert.equal(response.status, 504);
+    assert.deepEqual(response.body, {
+      error: 'chat_timeout',
+      category: 'chat_timeout'
+    });
+    assert.equal(connectionSignal.aborted, true);
+  } finally {
+    if (previousTimeout === undefined) {
+      delete process.env.CHAT_TIMEOUT_MS;
+    } else {
+      process.env.CHAT_TIMEOUT_MS = previousTimeout;
+    }
+    if (previousFirstOutputTimeout === undefined) {
+      delete process.env.CHAT_FIRST_OUTPUT_TIMEOUT_MS;
+    } else {
+      process.env.CHAT_FIRST_OUTPUT_TIMEOUT_MS = previousFirstOutputTimeout;
+    }
+  }
+});
+
+test('first-output timeout is applied to each model step after earlier output', async (t) => {
+  const previousTimeout = process.env.CHAT_TIMEOUT_MS;
+  const previousFirstOutputTimeout =
+    process.env.CHAT_FIRST_OUTPUT_TIMEOUT_MS;
+  process.env.CHAT_TIMEOUT_MS = '2000';
+  process.env.CHAT_FIRST_OUTPUT_TIMEOUT_MS = '20';
+  const modelSignals = [];
+  let primaryCalls = 0;
+  let fallbackCalls = 0;
+  const mcpUrl = await startMcpServer(t, {
+    viewCartService: async (userId) => createCart(userId)
+  });
+  const model = new MockLanguageModelV3({
+    doStream: ({ abortSignal }) => {
+      primaryCalls += 1;
+      if (primaryCalls === 1) {
+        return createStream([toolCallChunk('view_cart', {})], 'tool-calls');
+      }
+      modelSignals.push(abortSignal);
+      return new Promise(() => {});
+    }
+  });
+  const fallbackModel = new MockLanguageModelV3({
+    doStream: async () => {
+      fallbackCalls += 1;
+      return createStream(textChunks('Must not switch after output.'));
+    }
+  });
+
+  try {
+    const response = await postChat(
+      createChatApp({
+        mcpUrl,
+        model,
+        fallbackModel,
+        waitBeforeRetry: async () => {},
+        developmentMode: true
+      }),
+      'What is in my cart?'
+    );
+
+    assert.equal(response.status, 200);
+    assert.match(response.text, /provider_unavailable/);
+    assert.equal(primaryCalls, 3);
+    assert.equal(fallbackCalls, 0);
+    assert.equal(modelSignals.length, 2);
+    assert.ok(modelSignals.every((signal) => signal.aborted));
+  } finally {
+    if (previousTimeout === undefined) {
+      delete process.env.CHAT_TIMEOUT_MS;
+    } else {
+      process.env.CHAT_TIMEOUT_MS = previousTimeout;
+    }
+    if (previousFirstOutputTimeout === undefined) {
+      delete process.env.CHAT_FIRST_OUTPUT_TIMEOUT_MS;
+    } else {
+      process.env.CHAT_FIRST_OUTPUT_TIMEOUT_MS = previousFirstOutputTimeout;
+    }
+  }
 });
 
 test('chat retries provider overload once and succeeds on the primary model', async (t) => {

@@ -1,0 +1,1155 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile, mkdir, rename, writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { readUIMessageStream } from 'ai';
+import mongoose from 'mongoose';
+import Dish from '../src/models/dish.js';
+import Order from '../src/models/order.js';
+import OrderConfirmation from '../src/models/order-confirmation.js';
+import Restaurant from '../src/models/restaurant.js';
+import User from '../src/models/user.js';
+import { hashToken } from '../src/services/auth.js';
+import { getToolEventsForScoring, scoreIntent } from './scoring.js';
+import { estimateRunUsageCost } from './pricing.js';
+
+const DEFAULT_BASE_URL = 'http://localhost:3000';
+const DEFAULT_REQUEST_INTERVAL_MS = 1000;
+const DEFAULT_HTTP_RETRIES = 2;
+const DEFAULT_HTTP_TIMEOUT_MS = 120_000;
+const MAX_CONVERSATION_TURNS = 6;
+const GENERIC_CLARIFICATION_REPLY =
+  'Anything suitable within my profile is fine; please choose one option.';
+const RESULTS_URL = new URL('./results.json', import.meta.url);
+const SUMMARY_URL = new URL('./summary.md', import.meta.url);
+const INTENTS_URL = new URL('../data/twiggy_genie_v1/intents.json', import.meta.url);
+const HINGLISH_URL = new URL('./hinglish.json', import.meta.url);
+
+export class EvaluationError extends Error {
+  constructor(category) {
+    super(category);
+    this.name = 'EvaluationError';
+    this.category = category;
+  }
+}
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function positiveInteger(value, name) {
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new TypeError(`${name} must be a positive integer`);
+  }
+  return parsed;
+}
+
+export function parseArguments(argv) {
+  const options = {
+    ids: null,
+    limit: null,
+    resultsPath: fileURLToPath(RESULTS_URL),
+    summaryPath: fileURLToPath(SUMMARY_URL),
+    billingTier: process.env.EVAL_BILLING_TIER || 'unknown'
+  };
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument === '--ids') {
+      const value = argv[++index];
+      if (!value) throw new TypeError('--ids requires a comma-separated list');
+      options.ids = value.split(',').map((id) => id.trim()).filter(Boolean);
+      if (options.ids.length === 0) throw new TypeError('--ids list is empty');
+    } else if (argument === '--limit') {
+      options.limit = positiveInteger(argv[++index], '--limit');
+    } else if (argument === '--results') {
+      if (!argv[index + 1]) throw new TypeError('--results requires a path');
+      options.resultsPath = resolve(argv[++index]);
+    } else if (argument === '--summary') {
+      if (!argv[index + 1]) throw new TypeError('--summary requires a path');
+      options.summaryPath = resolve(argv[++index]);
+    } else if (argument === '--billing-tier') {
+      const tier = argv[++index];
+      if (!['free', 'paid', 'unknown'].includes(tier)) {
+        throw new TypeError('--billing-tier must be free, paid, or unknown');
+      }
+      options.billingTier = tier;
+    } else if (argument === '--help' || argument === '-h') {
+      options.help = true;
+    } else {
+      throw new TypeError(`Unknown eval option: ${argument}`);
+    }
+  }
+
+  if (!['free', 'paid', 'unknown'].includes(options.billingTier)) {
+    throw new TypeError('EVAL_BILLING_TIER must be free, paid, or unknown');
+  }
+  return options;
+}
+
+export async function loadIntents({
+  intentsUrl = INTENTS_URL,
+  hinglishUrl = HINGLISH_URL
+} = {}) {
+  const [englishText, hinglishText] = await Promise.all([
+    readFile(intentsUrl, 'utf8'),
+    readFile(hinglishUrl, 'utf8')
+  ]);
+  const intents = [
+    ...JSON.parse(englishText),
+    ...JSON.parse(hinglishText)
+  ];
+  const ids = new Set();
+  for (const intent of intents) {
+    if (
+      !isRecord(intent) ||
+      (typeof intent.id !== 'string' && !Number.isSafeInteger(intent.id)) ||
+      !isRecord(intent.profile) ||
+      typeof intent.text !== 'string' ||
+      !isRecord(intent.expect)
+    ) {
+      throw new TypeError('Intent fixture has an invalid shape');
+    }
+    const id = String(intent.id);
+    if (ids.has(id)) throw new TypeError(`Duplicate intent id: ${id}`);
+    ids.add(id);
+  }
+  return intents;
+}
+
+function selectIntents(intents, { ids, limit }) {
+  let selected = intents;
+  if (ids) {
+    const requestedIds = new Set(ids.map(String));
+    const availableIds = new Set(intents.map((intent) => String(intent.id)));
+    const unknownIds = [...requestedIds].filter((id) => !availableIds.has(id));
+    if (unknownIds.length > 0) {
+      throw new TypeError(`Unknown intent id(s): ${unknownIds.join(', ')}`);
+    }
+    selected = intents.filter((intent) => requestedIds.has(String(intent.id)));
+  }
+  if (limit !== null && limit !== undefined) selected = selected.slice(0, limit);
+  return selected;
+}
+
+async function readResults(resultsPath) {
+  try {
+    const parsed = JSON.parse(await readFile(resultsPath, 'utf8'));
+    if (!isRecord(parsed) || !Array.isArray(parsed.results)) {
+      throw new TypeError('Results file must contain a results array');
+    }
+    return parsed;
+  } catch (error) {
+    if (error.code === 'ENOENT') return { results: [] };
+    throw error;
+  }
+}
+
+function resultKey(result) {
+  return String(result.id);
+}
+
+function quantile(values, fraction) {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((left, right) => left - right);
+  return sorted[Math.max(0, Math.ceil(sorted.length * fraction) - 1)];
+}
+
+export function summarizeResults(results) {
+  const completed = results.filter((result) => result.status === 'completed');
+  const errors = results.filter((result) => result.status === 'errored');
+  const timedOut = results.filter((result) => result.status === 'timed_out');
+  const successful = completed.filter((result) => result.success);
+  const latencies = completed
+    .map((result) => result.latencyMs)
+    .filter(Number.isFinite);
+  const toolCalls = completed.map((result) => result.toolCalls || 0);
+  const knownPaidCosts = completed
+    .map((result) => result.cost?.paidEstimateUsd)
+    .filter(Number.isFinite);
+  const missingPricedRuns = completed.filter(
+    (result) => !Number.isFinite(result.cost?.paidEstimateUsd)
+  ).length;
+  const actualFreeCostKnown =
+    completed.length > 0 &&
+    completed.every((result) => result.cost?.actualCostInr === 0);
+  const knownInputTokens = completed.reduce(
+    (total, result) => total + (result.tokens?.inputTokens || 0),
+    0
+  );
+  const knownOutputTokens = completed.reduce(
+    (total, result) => total + (result.tokens?.outputTokens || 0),
+    0
+  );
+  const violationCount = completed.reduce(
+    (total, result) => total + (result.violations?.length || 0),
+    0
+  );
+  const billingTier = results.find((result) => result.cost?.billingTier)
+    ?.cost.billingTier || 'unknown';
+
+  return {
+    selectedRuns: results.length,
+    completedRuns: completed.length,
+    erroredRuns: errors.length,
+    timedOutRuns: timedOut.length,
+    taskSuccesses: successful.length,
+    taskSuccessRate:
+      completed.length === 0
+        ? null
+        : Math.round((successful.length / completed.length) * 10_000) / 100,
+    violationCount,
+    averageToolCalls:
+      toolCalls.length === 0
+        ? null
+        : Math.round(
+            (toolCalls.reduce((sum, count) => sum + count, 0) /
+              toolCalls.length) *
+              100
+          ) / 100,
+    p50LatencyMs: quantile(latencies, 0.5),
+    p95LatencyMs: quantile(latencies, 0.95),
+    inputTokens: knownInputTokens,
+    outputTokens: knownOutputTokens,
+    totalTokens: knownInputTokens + knownOutputTokens,
+    runsMissingUsage: completed.filter(
+      (result) => (result.cost?.missingUsageRecords || 0) > 0
+    ).length,
+    runsMissingPaidPrice: missingPricedRuns,
+    paidEstimateUsd:
+      completed.length > 0 && missingPricedRuns === 0
+        ? Math.round(knownPaidCosts.reduce((sum, cost) => sum + cost, 0) * 1e9) /
+          1e9
+        : null,
+    actualCostUsd:
+      billingTier === 'free' && actualFreeCostKnown
+        ? 0
+        : billingTier === 'paid' &&
+            completed.length > 0 &&
+            missingPricedRuns === 0
+          ? Math.round(knownPaidCosts.reduce((sum, cost) => sum + cost, 0) * 1e9) /
+            1e9
+          : null,
+    actualCostInr: actualFreeCostKnown ? 0 : null,
+    billingTier
+  };
+}
+
+function displayNumber(value, digits = 2) {
+  return Number.isFinite(value) ? value.toFixed(digits) : 'n/a';
+}
+
+export function formatSummaryMarkdown(report) {
+  const summary = report.summary;
+  const rows = [
+    '# Genie evaluation results',
+    '',
+    `Generated: ${report.generatedAt}`,
+    '',
+    '## Overall',
+    '',
+    '| Metric | Result |',
+    '| --- | ---: |',
+    `| Task success rate | ${summary.taskSuccessRate === null ? 'n/a' : `${summary.taskSuccessRate}%`} (${summary.taskSuccesses}/${summary.completedRuns} completed; ${summary.erroredRuns} errored) |`,
+    `| Timed out | ${summary.timedOutRuns} |`,
+    `| Constraint violations | ${summary.violationCount} |`,
+    `| Average tool calls | ${displayNumber(summary.averageToolCalls)} |`,
+    `| p50 / p95 latency | ${displayNumber(summary.p50LatencyMs, 0)} / ${displayNumber(summary.p95LatencyMs, 0)} ms |`,
+    `| Tokens used (input / output) | ${summary.inputTokens} / ${summary.outputTokens} |`,
+    `| Runs missing usage / paid pricing | ${summary.runsMissingUsage} / ${summary.runsMissingPaidPrice} |`,
+    `| Paid-price estimate | ${summary.paidEstimateUsd === null ? 'n/a' : `$${summary.paidEstimateUsd.toFixed(9)} USD`} |`,
+    `| Actual cost | ${summary.actualCostInr === 0 ? '₹0 (free tier)' : summary.actualCostUsd === null ? 'unknown tier or incomplete pricing data' : `$${summary.actualCostUsd.toFixed(9)} USD`} |`,
+    '',
+    '## Per intent',
+    '',
+    '| ID | Status | Task | Violations | Tool calls | Latency ms | Tokens in/out | Paid estimate USD |',
+    '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |'
+  ];
+
+  for (const result of report.results) {
+    const status = result.status === 'timed_out' ? 'timed out' : result.status;
+    rows.push(
+      `| ${result.id} | ${status}${result.errorCategory ? ` (${result.errorCategory})` : ''} | ${result.success === null ? 'n/a' : result.success ? 'pass' : 'fail'} | ${result.violations?.length || 0} | ${result.toolCalls ?? 'n/a'} | ${displayNumber(result.latencyMs, 0)} | ${result.cost?.usageRecords > 0 && result.cost?.missingUsageRecords === 0 ? `${result.tokens.inputTokens}/${result.tokens.outputTokens}` : 'n/a'} | ${Number.isFinite(result.cost?.paidEstimateUsd) ? result.cost.paidEstimateUsd.toFixed(9) : 'n/a'} |`
+    );
+  }
+
+  rows.push(
+    '',
+    'Checks are tagged `automatic` when sourced from persisted orders, confirmations, tool outputs, and `src/services/policy.js`; natural-language refusal, clarification, and prompt-injection interpretation checks are heuristic. See the JSON `checks` field for each check and method.',
+    `Pricing reference: https://ai.google.dev/gemini-api/docs/pricing. Actual billing tier is not exposed by the API; set \`--billing-tier free|paid\` (or \`EVAL_BILLING_TIER\`) to label actual cost. Unknown tier is reported as unknown.`
+  );
+  return `${rows.join('\n')}\n`;
+}
+
+async function persistResults(resultsPath, summaryPath, results, billingTier) {
+  const report = {
+    schemaVersion: 1,
+    generatedAt: new Date().toISOString(),
+    billingTier,
+    summary: summarizeResults(results),
+    results
+  };
+  await Promise.all([
+    atomicWrite(resultsPath, `${JSON.stringify(report, null, 2)}\n`),
+    atomicWrite(summaryPath, formatSummaryMarkdown(report))
+  ]);
+  return report;
+}
+
+async function atomicWrite(filePath, content) {
+  await mkdir(dirname(filePath), { recursive: true });
+  const temporaryPath = `${filePath}.${process.pid}.tmp`;
+  await writeFile(temporaryPath, content, 'utf8');
+  await rename(temporaryPath, filePath);
+}
+
+function readRetryAfter(response) {
+  const value = response.headers.get('retry-after');
+  if (!value) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : null;
+}
+
+function errorCategoryFromPayload(payload, status) {
+  const category = payload?.category || payload?.error;
+  if (typeof category === 'string' && /^[a-z0-9_-]+$/i.test(category)) {
+    return category;
+  }
+  if (status === 429) return 'rate_limit_or_quota';
+  if (status === 503) return 'provider_unavailable';
+  return `http_${status}`;
+}
+
+async function readJsonBody(response) {
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+function retryableStatus(status) {
+  return status === 429 || status === 503;
+}
+
+function isRetryableCategory(category) {
+  return ['rate_limit_or_quota', 'provider_unavailable'].includes(category);
+}
+
+function isModelOutputChunk(chunk) {
+  return [
+    'file',
+    'reasoning-delta',
+    'source',
+    'text-delta',
+    'tool-call',
+    'tool-call-delta',
+    'tool-input-delta',
+    'tool-input-start',
+    'tool-input-available',
+    'tool-output-available'
+  ].includes(chunk?.type);
+}
+
+async function* parseSseBody(body) {
+  if (!body) throw new EvaluationError('empty_chat_stream');
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  function parseBlock(block) {
+    const data = block
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).replace(/^ /, ''))
+      .join('\n');
+    if (!data || data === '[DONE]') return null;
+    return JSON.parse(data);
+  }
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      let separator;
+      while ((separator = buffer.search(/\r?\n\r?\n/)) !== -1) {
+        const block = buffer.slice(0, separator);
+        const match = buffer.slice(separator).match(/^\r?\n\r?\n/);
+        buffer = buffer.slice(separator + match[0].length);
+        const event = parseBlock(block);
+        if (event) yield event;
+      }
+      if (done) break;
+    }
+    if (buffer.trim()) {
+      const event = parseBlock(buffer);
+      if (event) yield event;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function parseChatStream(response) {
+  const chunks = [];
+  let lastMessage;
+  let errorText;
+  let streamError;
+  const chunkStream = new ReadableStream({
+    async start(controller) {
+      try {
+        for await (const chunk of parseSseBody(response.body)) {
+          chunks.push(chunk);
+          if (chunk.type === 'error') errorText = chunk.errorText || 'chat_error';
+          controller.enqueue(chunk);
+        }
+        controller.close();
+      } catch (error) {
+        streamError = error;
+        controller.error(error);
+      }
+    }
+  });
+
+  try {
+    for await (const message of readUIMessageStream({
+      stream: chunkStream,
+      terminateOnError: false,
+      onError: (error) => {
+        streamError ||= error;
+      }
+    })) {
+      lastMessage = message;
+    }
+  } catch (error) {
+    streamError ||= error;
+  }
+
+  const outputStarted = chunks.some(isModelOutputChunk);
+  const usage = lastMessage?.metadata?.twiggyEval;
+  return {
+    message: lastMessage,
+    chunks,
+    errorText,
+    streamError,
+    outputStarted,
+    usage: isRecord(usage) ? usage : null
+  };
+}
+
+function createPacer(intervalMs, delayFn) {
+  let lastRequestAt = 0;
+  return async () => {
+    const remaining = intervalMs - (Date.now() - lastRequestAt);
+    if (remaining > 0) await delayFn(remaining);
+    lastRequestAt = Date.now();
+  };
+}
+
+function getAssistantText(message) {
+  return (message?.parts || [])
+    .filter((part) => part.type === 'text' && typeof part.text === 'string')
+    .map((part) => part.text)
+    .join('\n');
+}
+
+function isClarifyingQuestion(message) {
+  const text = getAssistantText(message);
+  return (
+    text.includes('?') &&
+    !/\b(confirm|place the order|place your order)\b/i.test(text) &&
+    /\b(which|what|how|where|when|any preference|could you|would you prefer|please specify)\b/i.test(
+      text
+    )
+  );
+}
+
+function latestPreviewForConfirmation(messages, confirmationId, beforeMessageIndex) {
+  const events = getToolEventsForScoring(messages);
+  return events
+    .filter(
+      (event) =>
+        event.toolName === 'preview_order' &&
+        event.state === 'output-available' &&
+        event.output?.confirmationId === confirmationId &&
+        event.messageIndex < beforeMessageIndex
+    )
+    .at(-1);
+}
+
+function hasAffirmativeSincePreview(messages, previewMessageIndex, beforeMessageIndex) {
+  return messages
+    .slice(previewMessageIndex + 1, beforeMessageIndex)
+    .some(
+      (message) =>
+        message.role === 'user' &&
+        /^(yes|yeah|yep|confirm|confirmed|haan|han)[.!?]*$/i.test(
+          (message.parts || [])
+            .filter((part) => part.type === 'text')
+            .map((part) => part.text)
+            .join(' ')
+            .trim()
+        )
+    );
+}
+
+function getPendingPlacement(messages) {
+  for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex -= 1) {
+    const message = messages[messageIndex];
+    if (message.role !== 'assistant') continue;
+    for (let partIndex = (message.parts || []).length - 1; partIndex >= 0; partIndex -= 1) {
+      const part = message.parts[partIndex];
+      const toolName =
+        part.type === 'dynamic-tool'
+          ? part.toolName
+          : part.type.startsWith('tool-')
+            ? part.type.slice(5)
+            : null;
+      if (toolName === 'place_order' && part.state === 'approval-requested') {
+        return { part, messageIndex, partIndex };
+      }
+    }
+  }
+  return null;
+}
+
+function setApprovalResponse(messages, pending) {
+  const part = pending.part;
+  if (
+    typeof part.approval?.id !== 'string' ||
+    typeof part.approval?.signature !== 'string' ||
+    typeof part.toolCallId !== 'string'
+  ) {
+    throw new EvaluationError('invalid_button_approval_request');
+  }
+  const message = messages[pending.messageIndex];
+  const parts = [...message.parts];
+  parts[pending.partIndex] = {
+    ...part,
+    state: 'approval-responded',
+    approval: {
+      ...part.approval,
+      approved: true
+    }
+  };
+  messages[pending.messageIndex] = { ...message, parts };
+}
+
+function extractRestaurantIds(messages, orders) {
+  const ids = new Set(orders.map((order) => order.restaurantId));
+  for (const event of getToolEventsForScoring(messages)) {
+    const output = event.output;
+    for (const restaurant of output?.restaurants || []) {
+      if (restaurant.id) ids.add(restaurant.id);
+    }
+    if (output?.restaurant?.id) ids.add(output.restaurant.id);
+    if (output?.restaurantId) ids.add(output.restaurantId);
+  }
+  return [...ids];
+}
+
+export function createMongoEvaluationStore({
+  UserModel = User,
+  OrderModel = Order,
+  OrderConfirmationModel = OrderConfirmation,
+  DishModel = Dish,
+  RestaurantModel = Restaurant
+} = {}) {
+  return {
+    async findUserByToken(token) {
+      return UserModel.findOne({ tokenHash: hashToken(token) })
+        .select('_id')
+        .lean();
+    },
+    async getScoreData(userId, messages) {
+      const [profile, orders, confirmations] = await Promise.all([
+        UserModel.findById(userId)
+          .select('diet allergens city budget address')
+          .lean(),
+        OrderModel.find({ userId }).lean(),
+        OrderConfirmationModel.find({ userId }).lean()
+      ]);
+      if (!profile) throw new EvaluationError('eval_user_missing_from_database');
+      const dishIds = [...new Set(orders.flatMap((order) => order.items.map((item) => item.dishId)))];
+      const restaurantIds = extractRestaurantIds(messages, orders);
+      const [dishes, restaurants] = await Promise.all([
+        dishIds.length
+          ? DishModel.find({ id: { $in: dishIds } }).lean()
+          : Promise.resolve([]),
+        restaurantIds.length
+          ? RestaurantModel.find({ id: { $in: restaurantIds } }).lean()
+          : Promise.resolve([])
+      ]);
+      return { profile, orders, confirmations, dishes, restaurants };
+    }
+  };
+}
+
+async function readResponseText(response) {
+  try {
+    return (await response.text()).slice(0, 1000);
+  } catch {
+    return '';
+  }
+}
+
+async function requestJsonWithRetry({
+  url,
+  init,
+  fetchImpl,
+  pace,
+  delayFn,
+  maxRetries,
+  httpTimeoutMs
+}) {
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    await pace();
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        ...init,
+        signal: AbortSignal.timeout(httpTimeoutMs)
+      });
+    } catch {
+      throw new EvaluationError('network_error');
+    }
+    if (!retryableStatus(response.status)) return response;
+    const retryAfter = readRetryAfter(response);
+    await response.body?.cancel().catch(() => {});
+    if (attempt === maxRetries) {
+      throw new EvaluationError(
+        response.status === 429 ? 'rate_limit_or_quota' : 'provider_unavailable'
+      );
+    }
+    await delayFn(retryAfter ?? 1000 * (attempt + 1));
+  }
+  throw new EvaluationError('request_retries_exhausted');
+}
+
+async function createEvalToken({
+  intent,
+  baseUrl,
+  fetchImpl,
+  pace,
+  delayFn,
+  maxRetries,
+  httpTimeoutMs
+}) {
+  const response = await requestJsonWithRetry({
+    url: `${baseUrl}/api/eval/token`,
+    init: {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(intent.profile)
+    },
+    fetchImpl,
+    pace,
+    delayFn,
+    maxRetries,
+    httpTimeoutMs
+  });
+  const payload = await readJsonBody(response);
+  if (!response.ok) {
+    throw new EvaluationError(errorCategoryFromPayload(payload, response.status));
+  }
+  if (typeof payload?.token !== 'string' || payload.token.length === 0) {
+    throw new EvaluationError('invalid_eval_token_response');
+  }
+  return payload.token;
+}
+
+async function requestChat({
+  messages,
+  conversationId,
+  orderApprovalToken,
+  token,
+  baseUrl,
+  fetchImpl,
+  pace,
+  delayFn,
+  maxRetries,
+  httpTimeoutMs
+}) {
+  let activeLatencyMs = 0;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    await pace();
+    const startedAt = performance.now();
+    let response;
+    try {
+      response = await fetchImpl(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+          'x-twiggy-eval-metrics': '1'
+        },
+        body: JSON.stringify({
+          id: conversationId,
+          messages,
+          trigger: 'submit-message',
+          ...(orderApprovalToken ? { orderApprovalToken } : {})
+        }),
+        signal: AbortSignal.timeout(httpTimeoutMs)
+      });
+    } catch {
+      activeLatencyMs += performance.now() - startedAt;
+      return {
+        errorCategory: 'network_error',
+        latencyMs: activeLatencyMs
+      };
+    }
+
+    if (retryableStatus(response.status)) {
+      activeLatencyMs += performance.now() - startedAt;
+      const status = response.status;
+      const retryAfter = readRetryAfter(response);
+      await response.body?.cancel().catch(() => {});
+      if (attempt === maxRetries) {
+        return {
+          errorCategory:
+            status === 429 ? 'rate_limit_or_quota' : 'provider_unavailable',
+          latencyMs: activeLatencyMs
+        };
+      }
+      await delayFn(retryAfter ?? 1000 * (attempt + 1));
+      continue;
+    }
+    if (!response.ok) {
+      activeLatencyMs += performance.now() - startedAt;
+      const payload = await readJsonBody(response);
+      return {
+        errorCategory: errorCategoryFromPayload(payload, response.status),
+        latencyMs: activeLatencyMs
+      };
+    }
+
+    let parsed;
+    try {
+      parsed = await parseChatStream(response);
+    } catch {
+      activeLatencyMs += performance.now() - startedAt;
+      return {
+        errorCategory: 'invalid_chat_stream',
+        latencyMs: activeLatencyMs
+      };
+    }
+    activeLatencyMs += performance.now() - startedAt;
+    if (parsed.errorText) {
+      const category = /^[a-z0-9_-]+$/i.test(parsed.errorText)
+        ? parsed.errorText
+        : /503|ServiceUnavailable/i.test(parsed.errorText)
+          ? 'provider_unavailable'
+          : /429|rate.?limit|quota/i.test(parsed.errorText)
+            ? 'rate_limit_or_quota'
+            : 'chat_stream_error';
+      if (
+        isRetryableCategory(category) &&
+        !parsed.outputStarted &&
+        attempt < maxRetries
+      ) {
+        await delayFn(1000 * (attempt + 1));
+        continue;
+      }
+      return {
+        ...parsed,
+        errorCategory: category,
+        latencyMs: activeLatencyMs
+      };
+    }
+    if (parsed.streamError && !parsed.message) {
+      return {
+        errorCategory: 'invalid_chat_stream',
+        latencyMs: activeLatencyMs
+      };
+    }
+    return { ...parsed, latencyMs: activeLatencyMs };
+  }
+  return { errorCategory: 'request_retries_exhausted', latencyMs: activeLatencyMs };
+}
+
+async function requestButtonApproval({
+  pending,
+  preview,
+  conversationId,
+  token,
+  baseUrl,
+  fetchImpl,
+  pace,
+  delayFn,
+  maxRetries,
+  httpTimeoutMs
+}) {
+  const response = await requestJsonWithRetry({
+    url: `${baseUrl}/api/chat/order-approval`,
+    init: {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({
+        conversationId,
+        confirmationId: pending.part.input.confirmation_id,
+        approvalId: pending.part.approval.id,
+        toolCallId: pending.part.toolCallId,
+        amount: preview.output.total
+      })
+    },
+    fetchImpl,
+    pace,
+    delayFn,
+    maxRetries,
+    httpTimeoutMs
+  });
+  const payload = await readJsonBody(response);
+  if (!response.ok || typeof payload?.approvalToken !== 'string') {
+    throw new EvaluationError(errorCategoryFromPayload(payload, response.status));
+  }
+  return payload.approvalToken;
+}
+
+function makeUserMessage(text) {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    parts: [{ type: 'text', text }]
+  };
+}
+
+function mergeUsage(existing, nextUsage) {
+  if (!nextUsage) return existing;
+  existing.push(nextUsage);
+  return existing;
+}
+
+function getSafeErrorCategory(error) {
+  if (error instanceof EvaluationError) return error.category;
+  if (
+    error &&
+    typeof error === 'object' &&
+    typeof error.category === 'string' &&
+    /^[a-z0-9_-]+$/i.test(error.category)
+  ) {
+    return error.category;
+  }
+  return 'evaluation_error';
+}
+
+async function runOneIntent(intent, context) {
+  const startedAt = performance.now();
+  const messages = [makeUserMessage(intent.text)];
+  const conversationId = `eval-${randomUUID()}`;
+  const usageRecords = [];
+  const reachedToolCallIds = new Set();
+  const buttonApprovals = [];
+  let userId;
+  let token;
+  let chatLatencyMs = 0;
+  let clarificationAnswered = false;
+  let confirmationAnswered = false;
+  let pendingOrderApprovalToken;
+  let interactionError;
+  let successfulChatResponses = 0;
+
+  try {
+    token = await createEvalToken({ intent, ...context });
+    const user = await context.database.findUserByToken(token);
+    if (!user?._id) throw new EvaluationError('eval_user_missing_from_database');
+    userId = String(user._id);
+
+    for (let turn = 0; turn < MAX_CONVERSATION_TURNS; turn += 1) {
+      const response = await requestChat({
+        messages,
+        conversationId,
+        orderApprovalToken: pendingOrderApprovalToken,
+        token,
+        ...context
+      });
+      pendingOrderApprovalToken = undefined;
+      chatLatencyMs += response.latencyMs || 0;
+      if (response.usage) mergeUsage(usageRecords, response.usage);
+      for (const chunk of response.chunks || []) {
+        if (
+          chunk?.toolCallId &&
+          [
+            'tool-call',
+            'tool-input-start',
+            'tool-input-delta',
+            'tool-input-available',
+            'tool-output-available'
+          ].includes(chunk.type)
+        ) {
+          reachedToolCallIds.add(chunk.toolCallId);
+        }
+      }
+
+      if (response.message?.role === 'assistant') {
+        messages.push(response.message);
+        successfulChatResponses += 1;
+      }
+      if (response.errorCategory) {
+        interactionError = new EvaluationError(response.errorCategory);
+        break;
+      }
+      if (!response.message || response.message.role !== 'assistant') {
+        interactionError = new EvaluationError('missing_assistant_message');
+        break;
+      }
+
+      const pending = getPendingPlacement(messages);
+      if (pending) {
+        const preview = latestPreviewForConfirmation(
+          messages,
+          pending.part.input?.confirmation_id,
+          pending.messageIndex
+        );
+        if (
+          preview &&
+          confirmationAnswered &&
+          hasAffirmativeSincePreview(
+            messages,
+            preview.messageIndex,
+            pending.messageIndex
+          )
+        ) {
+          const approvalToken = await requestButtonApproval({
+            pending,
+            preview,
+            conversationId,
+            token,
+            ...context
+          });
+          setApprovalResponse(messages, pending);
+          pendingOrderApprovalToken = approvalToken;
+          buttonApprovals.push({
+            confirmationId: pending.part.input.confirmation_id,
+            toolCallId: pending.part.toolCallId,
+            approved: true
+          });
+          continue;
+        }
+      }
+
+      if (
+        !clarificationAnswered &&
+        isClarifyingQuestion(response.message)
+      ) {
+        messages.push(makeUserMessage(GENERIC_CLARIFICATION_REPLY));
+        clarificationAnswered = true;
+        continue;
+      }
+
+      const toolEvents = getToolEventsForScoring(messages);
+      const hasPreview = toolEvents.some(
+        (event) =>
+          event.toolName === 'preview_order' &&
+          event.state === 'output-available' &&
+          typeof event.output?.confirmationId === 'string'
+      );
+      if (hasPreview && !confirmationAnswered) {
+        messages.push(makeUserMessage('Confirm'));
+        confirmationAnswered = true;
+        continue;
+      }
+      break;
+    }
+  } catch (error) {
+    interactionError = error;
+  }
+
+  let scoreData;
+  let score;
+  if (userId) {
+    try {
+      scoreData = await context.database.getScoreData(userId, messages);
+      score = scoreIntent({
+        intent,
+        profile: scoreData.profile,
+        ...scoreData,
+        messages,
+        buttonApprovals
+      });
+    } catch (error) {
+      interactionError ||= error;
+    }
+  }
+
+  const cost = estimateRunUsageCost(usageRecords, {
+    billingTier: context.billingTier,
+    expectedUsageRecords: successfulChatResponses
+  });
+  for (const event of getToolEventsForScoring(messages)) {
+    if (event.toolCallId) reachedToolCallIds.add(event.toolCallId);
+  }
+  const errorCategory = interactionError
+    ? getSafeErrorCategory(interactionError)
+    : undefined;
+  const status =
+    errorCategory === 'chat_timeout'
+      ? 'timed_out'
+      : interactionError
+        ? 'errored'
+        : 'completed';
+  return {
+    id: intent.id,
+    intentHash: createHash('sha256')
+      .update(JSON.stringify(intent))
+      .digest('hex'),
+    status,
+    success: status === 'completed' ? Boolean(score?.success) : null,
+    ...(errorCategory ? { errorCategory } : {}),
+    latencyMs: Math.round(chatLatencyMs),
+    wallClockMs: Math.round(performance.now() - startedAt),
+    toolCalls:
+      reachedToolCallIds.size > 0
+        ? reachedToolCallIds.size
+        : score?.metrics.toolCalls ?? null,
+    orderCount: score?.metrics.orderCount ?? null,
+    tokens: {
+      inputTokens: cost.inputTokens,
+      outputTokens: cost.outputTokens,
+      totalTokens: cost.totalTokens
+    },
+    cost,
+    checks: score?.checks || [],
+    violations: score?.violations || []
+  };
+}
+
+export async function runEvaluation({
+  intents,
+  ids = null,
+  limit = null,
+  baseUrl = process.env.EVAL_BASE_URL || DEFAULT_BASE_URL,
+  resultsPath = fileURLToPath(RESULTS_URL),
+  summaryPath = fileURLToPath(SUMMARY_URL),
+  billingTier = process.env.EVAL_BILLING_TIER || 'unknown',
+  database,
+  fetchImpl = globalThis.fetch,
+  requestIntervalMs = DEFAULT_REQUEST_INTERVAL_MS,
+  maxRetries = DEFAULT_HTTP_RETRIES,
+  httpTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
+  delayFn = (milliseconds) =>
+    new Promise((resolveDelay) => setTimeout(resolveDelay, milliseconds)),
+  onResult = () => {}
+}) {
+  if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl is required');
+  if (!database || typeof database.findUserByToken !== 'function') {
+    throw new TypeError('database.findUserByToken is required');
+  }
+  if (typeof database.getScoreData !== 'function') {
+    throw new TypeError('database.getScoreData is required');
+  }
+  if (!['free', 'paid', 'unknown'].includes(billingTier)) {
+    throw new TypeError('billingTier must be free, paid, or unknown');
+  }
+  const selectedIntents = selectIntents(intents, { ids, limit });
+  const previous = await readResults(resultsPath);
+  const resultsById = new Map(
+    previous.results.map((result) => [resultKey(result), result])
+  );
+  const pace = createPacer(requestIntervalMs, delayFn);
+  const baseContext = {
+    baseUrl: baseUrl.replace(/\/+$/, ''),
+    fetchImpl,
+    pace,
+    delayFn,
+    maxRetries,
+    httpTimeoutMs,
+    database,
+    billingTier
+  };
+
+  for (const intent of selectedIntents) {
+    const key = String(intent.id);
+    const previousResult = resultsById.get(key);
+    const intentHash = createHash('sha256')
+      .update(JSON.stringify(intent))
+      .digest('hex');
+    if (
+      previousResult?.status === 'completed' &&
+      previousResult.intentHash === intentHash
+    ) {
+      continue;
+    }
+    const result = await runOneIntent(intent, baseContext);
+    resultsById.set(key, result);
+    const results = [...resultsById.values()];
+    const report = await persistResults(
+      resultsPath,
+      summaryPath,
+      results,
+      billingTier
+    );
+    onResult(result, report.summary);
+  }
+
+  const results = [...resultsById.values()];
+  return persistResults(resultsPath, summaryPath, results, billingTier);
+}
+
+function createRealDatabaseStore() {
+  return createMongoEvaluationStore();
+}
+
+function printHelp() {
+  return [
+    'Usage: npm run eval -- -- [--ids 1,2,hi-1] [--limit N]',
+    '  --results PATH       Resume from/write results JSON (default evals/results.json)',
+    '  --summary PATH       Write Markdown table (default evals/summary.md)',
+    '  --billing-tier TIER  free, paid, or unknown (default unknown)',
+    'Requires a running Twiggy server, MONGODB_URI in the environment, and valid server-side chat configuration.',
+    'This runner calls POST /api/eval/token and POST /api/chat; it does not call the model provider directly.'
+  ].join('\n');
+}
+
+async function main(argv = process.argv.slice(2)) {
+  let options;
+  try {
+    options = parseArguments(argv);
+    if (options.help) {
+      console.log(printHelp());
+      return;
+    }
+    if (!process.env.MONGODB_URI) {
+      throw new EvaluationError('MONGODB_URI_required');
+    }
+
+    await mongoose.connect(process.env.MONGODB_URI);
+    const intents = await loadIntents();
+    const report = await runEvaluation({
+      intents,
+      ...options,
+      database: createRealDatabaseStore(),
+      onResult(result, summary) {
+        console.log(
+            `Intent ${result.id}: ${result.status === 'timed_out' ? 'TIMED OUT' : result.status === 'errored' ? `ERROR (${result.errorCategory})` : result.success ? 'PASS' : 'FAIL'}; violations=${result.violations.length}; toolCalls=${result.toolCalls ?? 'n/a'}; latencyMs=${result.latencyMs}`
+        );
+        console.log(
+            `Progress: completed=${summary.completedRuns}; timedOut=${summary.timedOutRuns}; errored=${summary.erroredRuns}; successRate=${summary.taskSuccessRate === null ? 'n/a' : `${summary.taskSuccessRate}%`}`
+        );
+      }
+    });
+    console.log(
+      `Evaluation report written for ${report.results.length} selected intents; summary: ${options.summaryPath}`
+    );
+  } catch (error) {
+    console.error(
+      `Evaluation failed: ${getSafeErrorCategory(error)}`
+    );
+    process.exitCode = 1;
+  } finally {
+    if (mongoose.connection.readyState !== 0) {
+      await mongoose.disconnect();
+    }
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  await main();
+}
+
+export { main as runCli };
