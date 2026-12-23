@@ -18,6 +18,7 @@ import {
   trackOrder
 } from '../services/order.js';
 import { isDishAllowed } from '../services/policy.js';
+import { chatOrderApprovalStore } from '../services/chat-order-approval.js';
 
 const restaurantSchema = z
   .object({
@@ -241,7 +242,8 @@ export function createTwiggyMcpServer({
   previewOrderService = previewOrder,
   placeOrderService = placeOrder,
   trackOrderService = trackOrder,
-  cancelOrderService = cancelOrder
+  cancelOrderService = cancelOrder,
+  orderApprovalStore = chatOrderApprovalStore
 }) {
   if (!user || user._id === undefined || user._id === null) {
     throw new TypeError('Authenticated user is required');
@@ -331,13 +333,14 @@ export function createTwiggyMcpServer({
       outputSchema: cartOutputSchema
     },
     (input) =>
-      runTool(() =>
-        addToCartService(userId, input.dish_id, input.quantity, {
+      runTool(async () => {
+        await orderApprovalStore.invalidateUserPreviews(userId);
+        return addToCartService(userId, input.dish_id, input.quantity, {
           mode: input.mode,
           excludeAllergens: input.exclude_allergens,
           maxTotal: input.max_total
-        })
-      )
+        });
+      })
   );
 
   server.registerTool(
@@ -363,7 +366,8 @@ export function createTwiggyMcpServer({
   server.registerTool(
     'place_order',
     {
-      description: 'Place an order using a valid, unexpired preview confirmation ID.',
+      description:
+        'Place an order using a valid preview confirmation ID. Set confirm_high_value to true when the total exceeds ₹2000.',
       inputSchema: z
         .object({
           confirmation_id: z.string().optional(),
@@ -373,11 +377,20 @@ export function createTwiggyMcpServer({
       outputSchema: placeOrderOutputSchema
     },
     (input) =>
-      runTool(() =>
-        placeOrderService(userId, input.confirmation_id, {
-          confirmHighValue: input.confirm_high_value
-        })
-      )
+      runTool(async () => {
+        if (
+          input.confirmation_id === undefined ||
+          input.confirmation_id === null ||
+          String(input.confirmation_id).trim() === ''
+        ) {
+          throw new Error('Confirmation ID is required');
+        }
+        const placed = await placeOrderService(userId, input.confirmation_id, {
+          confirmHighValue: input.confirm_high_value === true
+        });
+        await orderApprovalStore.invalidateUserPreviews(userId);
+        return placed;
+      })
   );
 
   server.registerTool(

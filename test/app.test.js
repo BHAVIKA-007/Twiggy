@@ -21,7 +21,11 @@ test('production web assets and browser fallback leave API paths untouched', asy
   chatRouter.post('/', (_request, response) =>
     response.status(418).json({ route: 'chat' })
   );
-  const app = createApp({ webDistPath, chatRouter });
+  const cartRouter = express.Router();
+  cartRouter.get('/', (_request, response) =>
+    response.status(418).json({ route: 'cart' })
+  );
+  const app = createApp({ webDistPath, chatRouter, cartRouter });
 
   const home = await request(app).get('/').set('Accept', 'text/html');
   assert.equal(home.status, 200);
@@ -42,6 +46,10 @@ test('production web assets and browser fallback leave API paths untouched', asy
   const chat = await request(app).post('/api/chat').send({});
   assert.equal(chat.status, 418);
   assert.deepEqual(chat.body, { route: 'chat' });
+
+  const cart = await request(app).get('/api/cart');
+  assert.equal(cart.status, 418);
+  assert.deepEqual(cart.body, { route: 'cart' });
 
   const profile = await request(app).get('/profile').set('Accept', 'text/html');
   assert.equal(profile.status, 401);

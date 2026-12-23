@@ -27,6 +27,7 @@ const cartSchema = new mongoose.Schema(
         message: 'maxTotal must be a positive number'
       }
     },
+    revision: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
     items: { type: [cartItemSchema], required: true, default: [] },
     excludeAllergens: { type: [String], required: true, default: [] }
   },

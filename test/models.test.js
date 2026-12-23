@@ -143,11 +143,13 @@ test('cart model stores one user cart with dish quantities and allergen exclusio
     'items',
     'maxTotal',
     'restaurantId',
+    'revision',
     'userId'
   ]);
   assert.equal(Cart.schema.path('userId').instance, 'ObjectId');
   assert.equal(Cart.schema.path('restaurantId').instance, 'String');
   assert.equal(Cart.schema.path('maxTotal').instance, 'Number');
+  assert.equal(Cart.schema.path('revision').instance, 'Number');
   assert.equal(Cart.schema.path('items').instance, 'Array');
   assert.equal(Cart.schema.path('excludeAllergens').instance, 'Array');
   assert.equal(Cart.schema.path('userId').options.unique, true);

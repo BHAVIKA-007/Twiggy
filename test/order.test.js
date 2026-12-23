@@ -145,6 +145,7 @@ function createFixture({
     state.carts.set(userId, {
       _id: `CART-${userId}`,
       userId,
+      revision: 0,
       restaurantId,
       items: clone(cartItems),
       excludeAllergens: [...excludeAllergens],
@@ -163,6 +164,10 @@ function createFixture({
         if (!cart) return null;
         for (const [key, value] of Object.entries(filter)) {
           if (key === 'userId') continue;
+          if (key === 'revision' && value?.$exists === false) {
+            if (cart.revision !== undefined) return null;
+            continue;
+          }
           if (key === '_id' || key === 'restaurantId' || key === 'maxTotal') {
             if (String(cart[key]) !== String(value)) return null;
           } else if (!isDeepStrictEqual(cart[key], value)) {
@@ -170,7 +175,11 @@ function createFixture({
           }
         }
 
-        const updated = { ...cart, ...clone(update.$set) };
+        const updated = {
+          ...cart,
+          ...clone(update.$set),
+          revision: cart.revision + (update.$inc?.revision || 0)
+        };
         state.carts.set(String(filter.userId), updated);
         return clone(updated);
       })
@@ -519,6 +528,31 @@ test('successful placement consumes its confirmation and clears cart items and m
     fixture.placeOrder('U001', preview.confirmationId),
     /Confirmation ID has already been used/
   );
+});
+
+test('a cart change and reversal still invalidates its previous preview', async () => {
+  const fixture = createFixture();
+  const preview = await fixture.previewOrder('U001');
+  const cart = fixture.state.carts.get('U001');
+  cart.items = [{ dishId: 'D0002', quantity: 1 }];
+  cart.revision += 1;
+  cart.items = [{ dishId: 'D0001', quantity: 1 }];
+  cart.revision += 1;
+
+  await assert.rejects(
+    fixture.placeOrder('U001', preview.confirmationId),
+    /Confirmation does not match the current order details/
+  );
+  assert.equal(fixture.state.orders.length, 0);
+});
+
+test('legacy carts without a revision can still place an unchanged preview', async () => {
+  const fixture = createFixture();
+  const preview = await fixture.previewOrder('U001');
+  delete fixture.state.carts.get('U001').revision;
+
+  const order = await fixture.placeOrder('U001', preview.confirmationId);
+  assert.equal(order.status, 'PLACED');
 });
 
 test('simultaneous placeOrder calls produce only one order', async () => {

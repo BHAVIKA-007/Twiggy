@@ -309,7 +309,8 @@ export function createCartService({
             items,
             excludeAllergens,
             maxTotal
-          }
+          },
+          $inc: { revision: 1 }
         },
         {
           returnDocument: 'after',

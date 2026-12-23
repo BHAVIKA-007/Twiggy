@@ -1,5 +1,6 @@
 import { google } from '@ai-sdk/google';
 import { createMCPClient } from '@ai-sdk/mcp';
+import { randomUUID } from 'node:crypto';
 import {
   APICallError,
   InvalidToolInputError,
@@ -16,11 +17,18 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import User from '../models/user.js';
 import { createAuthMiddleware } from '../services/auth.js';
+import { placeOrder } from '../services/order.js';
+import {
+  chatOrderApprovalStore,
+  signOrderAuthorization,
+  verifyOrderAuthorization
+} from '../services/chat-order-approval.js';
 
 export const CHAT_MODEL = 'gemini-3.8-flash';
 export const DEFAULT_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 export const MAX_AGENT_STEPS = 6;
 export const CHAT_TIMEOUT_MS = 30_000;
+export const FIRST_OUTPUT_TIMEOUT_MS = 10_000;
 const PROVIDER_RETRY_DELAY_MS = 1_000;
 
 const TOOL_NAMES = [
@@ -62,7 +70,17 @@ const requestSchema = z
     id: z.string(),
     messages: z.array(z.unknown()).min(1),
     trigger: z.enum(['submit-message', 'regenerate-message']),
-    messageId: z.string().optional()
+    messageId: z.string().optional(),
+    orderApprovalToken: z.string().optional()
+  })
+  .strict();
+const orderApprovalRequestSchema = z
+  .object({
+    conversationId: z.string().min(1),
+    confirmationId: z.string().min(1),
+    approvalId: z.string().min(1),
+    toolCallId: z.string().min(1),
+    amount: z.number().finite().nonnegative()
   })
   .strict();
 
@@ -71,6 +89,13 @@ class ChatFailure extends Error {
     super(category);
     this.category = category;
     this.cause = cause;
+  }
+}
+
+class FirstOutputTimeoutError extends Error {
+  constructor() {
+    super('Model did not produce output before the first-output deadline');
+    this.name = 'FirstOutputTimeoutError';
   }
 }
 
@@ -117,6 +142,7 @@ function getGoogleError(error) {
 
 function classifyChatFailure(error, stage) {
   if (error instanceof ChatFailure) return error.category;
+  if (error instanceof FirstOutputTimeoutError) return 'provider_unavailable';
   if (stage === 'mcp_connection') return 'mcp_connection';
   const underlyingError = getUnderlyingError(error);
   const { status, message } = getGoogleError(underlyingError);
@@ -208,10 +234,157 @@ function isProviderUnavailable(error) {
   return classifyChatFailure(error, 'gemini') === 'provider_unavailable';
 }
 
+function isModelOutputChunk(chunk) {
+  return [
+    'file',
+    'reasoning-delta',
+    'source',
+    'text-delta',
+    'tool-call',
+    'tool-call-delta',
+    'tool-input-delta',
+    'tool-input-start'
+  ].includes(chunk?.type);
+}
+
+function replayModelStream(reader, bufferedChunks) {
+  let bufferedIndex = 0;
+  let readerReleased = false;
+  const releaseReader = () => {
+    if (readerReleased) return;
+    readerReleased = true;
+    reader.releaseLock();
+  };
+
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        if (bufferedIndex < bufferedChunks.length) {
+          controller.enqueue(bufferedChunks[bufferedIndex]);
+          bufferedIndex += 1;
+          return;
+        }
+
+        const { done, value } = await reader.read();
+        if (done) {
+          releaseReader();
+          controller.close();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch (error) {
+        releaseReader();
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      try {
+        await reader.cancel(reason);
+      } finally {
+        releaseReader();
+      }
+    }
+  });
+}
+
+async function doStreamWithFirstOutputTimeout({
+  model,
+  args,
+  parentSignal,
+  timeoutMs
+}) {
+  const callOptions = args[0] || {};
+  const parentSignals = [parentSignal, callOptions.abortSignal].filter(Boolean);
+  const combinedParentSignal = AbortSignal.any(parentSignals);
+  if (combinedParentSignal.aborted) {
+    throw combinedParentSignal.reason;
+  }
+
+  const attemptController = new AbortController();
+  const attemptSignal = AbortSignal.any([
+    combinedParentSignal,
+    attemptController.signal
+  ]);
+  let rejectTimeout;
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    rejectTimeout = reject;
+    timer = setTimeout(() => {
+      const error = new FirstOutputTimeoutError();
+      attemptController.abort(error);
+      reject(error);
+    }, timeoutMs);
+  });
+  timeoutPromise.catch(() => {});
+
+  const abortAttempt = () => {
+    const reason =
+      combinedParentSignal.reason || new Error('Model call was aborted');
+    attemptController.abort(reason);
+    rejectTimeout(reason);
+  };
+  combinedParentSignal.addEventListener('abort', abortAttempt, { once: true });
+
+  let reader;
+  const closeTimeout = () => {
+    clearTimeout(timer);
+    combinedParentSignal.removeEventListener('abort', abortAttempt);
+  };
+  const modelCall = Promise.resolve().then(() =>
+    model.doStream(
+      { ...callOptions, abortSignal: attemptSignal },
+      ...args.slice(1)
+    )
+  );
+  modelCall.then(
+    (result) => {
+      if (attemptController.signal.aborted && result?.stream) {
+        Promise.resolve()
+          .then(() => result.stream.cancel(attemptController.signal.reason))
+          .catch(() => {});
+      }
+    },
+    () => {}
+  );
+
+  try {
+    const result = await Promise.race([modelCall, timeoutPromise]);
+    reader = result.stream.getReader();
+    const bufferedChunks = [];
+
+    while (true) {
+      const next = await Promise.race([reader.read(), timeoutPromise]);
+      if (next.done) throw new FirstOutputTimeoutError();
+      bufferedChunks.push(next.value);
+      if (isModelOutputChunk(next.value)) {
+        closeTimeout();
+        return {
+          ...result,
+          stream: replayModelStream(reader, bufferedChunks)
+        };
+      }
+    }
+  } catch (error) {
+    closeTimeout();
+    attemptController.abort(error);
+    if (reader) {
+      Promise.resolve()
+        .then(() => reader.cancel(error))
+        .then(
+          () => reader.releaseLock(),
+          () => reader.releaseLock()
+        )
+        .catch(() => {});
+    }
+    throw error;
+  }
+}
+
 function createProviderRetryingModel({
   primaryModel,
   fallbackModel,
   abortSignal,
+  firstOutputTimeoutMs,
   hasOutputStarted,
   onProviderFailure,
   onModelFallback,
@@ -222,8 +395,17 @@ function createProviderRetryingModel({
 
   const doStream = async (...args) => {
     const attemptedModel = activeModel;
+    const attempt = () =>
+      hasOutputStarted()
+        ? attemptedModel.doStream(...args)
+        : doStreamWithFirstOutputTimeout({
+            model: attemptedModel,
+            args,
+            parentSignal: abortSignal,
+            timeoutMs: firstOutputTimeoutMs
+          });
     try {
-      return await attemptedModel.doStream(...args);
+      return await attempt();
     } catch (firstError) {
       if (!isProviderUnavailable(firstError)) throw firstError;
       onProviderFailure(firstError, attemptedModel, 1);
@@ -231,7 +413,7 @@ function createProviderRetryingModel({
 
     await waitBeforeRetry(PROVIDER_RETRY_DELAY_MS, abortSignal);
     try {
-      return await attemptedModel.doStream(...args);
+      return await attempt();
     } catch (retryError) {
       if (!isProviderUnavailable(retryError)) throw retryError;
       onProviderFailure(retryError, attemptedModel, 2);
@@ -247,7 +429,14 @@ function createProviderRetryingModel({
         activeModel = fallbackModel;
         onModelFallback(fallbackModel);
         try {
-          return await fallbackModel.doStream(...args);
+          return hasOutputStarted()
+            ? await fallbackModel.doStream(...args)
+            : await doStreamWithFirstOutputTimeout({
+                model: fallbackModel,
+                args,
+                parentSignal: abortSignal,
+                timeoutMs: firstOutputTimeoutMs
+              });
         } catch (fallbackError) {
           if (isProviderUnavailable(fallbackError)) {
             onProviderFailure(fallbackError, fallbackModel, 1);
@@ -355,7 +544,82 @@ function createGuardedStreamResponse(response, shouldStop) {
   });
 }
 
-function wrapToolErrors(tools, onDuration) {
+function getUiToolName(part) {
+  if (part.type === 'dynamic-tool') return part.toolName;
+  return part.type.startsWith('tool-') ? part.type.slice(5) : '';
+}
+
+function getLastUserMessage(messages) {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === 'user') return messages[index];
+  }
+  return null;
+}
+
+function getUserMessageText(message) {
+  return (message?.parts || [])
+    .filter((part) => part.type === 'text')
+    .map((part) => part.text)
+    .join(' ')
+    .trim();
+}
+
+function isExplicitAffirmative(text) {
+  const normalized = text
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?]+$/g, '')
+    .replace(/\s+/g, ' ');
+  return /^(?:yes|yeah|yep|confirm|confirmed|haan|han)(?:[,\s]+(?:please|place my order|confirm my order|go ahead|proceed|do it|order now|order please))*$/.test(
+    normalized
+  );
+}
+
+function getApprovedPlaceOrder(messages) {
+  for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex -= 1) {
+    const message = messages[messageIndex];
+    if (message.role !== 'assistant') continue;
+    for (let partIndex = message.parts.length - 1; partIndex >= 0; partIndex -= 1) {
+      const part = message.parts[partIndex];
+      if (
+        getUiToolName(part) === 'place_order' &&
+        part.state === 'approval-responded' &&
+        part.approval?.approved === true &&
+        typeof part.approval.id === 'string' &&
+        typeof part.approval.signature === 'string' &&
+        typeof part.input?.confirmation_id === 'string'
+      ) {
+        return {
+          approvalId: part.approval.id,
+          confirmationId: part.input.confirmation_id,
+          toolCallId: part.toolCallId
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function isUsablePreview(state, confirmationId, requestId, now) {
+  return Boolean(
+    state &&
+      state.confirmationId === confirmationId &&
+      state.previewRequestId !== requestId &&
+      state.previewExpiresAt &&
+      new Date(state.previewExpiresAt) > now &&
+      state.approvalConsumedAt == null &&
+      state.authorizationId == null
+  );
+}
+
+function wrapToolErrors(
+  tools,
+  onDuration,
+  {
+    beforeExecute = async (_name, input) => input,
+    afterExecute = async () => {}
+  } = {}
+) {
   return Object.fromEntries(
     Object.entries(tools).map(([name, tool]) => {
       if (typeof tool?.execute !== 'function') return [name, tool];
@@ -365,13 +629,15 @@ function wrapToolErrors(tools, onDuration) {
         name,
         {
           ...tool,
-          execute: async (...args) => {
+          execute: async (input, ...args) => {
             const startedAt = performance.now();
             try {
-              const result = await execute(...args);
+              const nextInput = await beforeExecute(name, input, args[0]);
+              const result = await execute(nextInput, ...args);
               if (result?.isError === true) {
                 throw new Error('MCP tool returned an error');
               }
+              await afterExecute(name, result, input);
               return result;
             } catch (error) {
               throw new ChatFailure('tool_error', error);
@@ -473,6 +739,9 @@ export function createChatRouter(options = {}) {
     stream = streamText,
     logger = console,
     timeoutMs = CHAT_TIMEOUT_MS,
+    firstOutputTimeoutMs = FIRST_OUTPUT_TIMEOUT_MS,
+    orderApprovalStore = chatOrderApprovalStore,
+    placeOrderService = placeOrder,
     fallbackModel: injectedFallbackModel,
     waitBeforeRetry = (milliseconds, signal) =>
       delay(milliseconds, undefined, { signal }),
@@ -481,7 +750,7 @@ export function createChatRouter(options = {}) {
   const hasInjectedModel = Object.hasOwn(options, 'model');
   const model = hasInjectedModel
     ? options.model
-    : google(CHAT_MODEL);
+    : google(process.env.GEMINI_MODEL?.trim() || CHAT_MODEL);
   const fallbackModelName =
     process.env.GEMINI_FALLBACK_MODEL?.trim() || DEFAULT_FALLBACK_MODEL;
   const fallbackModel =
@@ -489,6 +758,57 @@ export function createChatRouter(options = {}) {
     (hasInjectedModel ? undefined : google(fallbackModelName));
   const router = Router();
   const authenticate = createAuthMiddleware({ UserModel, clock });
+
+  router.post('/order-approval', authenticate, async (request, response, next) => {
+    const body = orderApprovalRequestSchema.safeParse(request.body);
+    if (!body.success) {
+      return response.status(400).json({ error: 'Invalid order approval' });
+    }
+    if (!toolApprovalSecret) {
+      return response
+        .status(503)
+        .json({ error: 'Order approval is not configured' });
+    }
+
+    try {
+      const { conversationId, confirmationId, amount, approvalId, toolCallId } =
+        body.data;
+      const userId = String(request.authenticatedUser._id);
+      const state = await orderApprovalStore.getState(userId, conversationId);
+      const expiresAt = new Date(state?.previewExpiresAt);
+      if (
+        !state ||
+        state.confirmationId !== confirmationId ||
+        state.previewTotal !== amount ||
+        !Number.isFinite(expiresAt.getTime()) ||
+        expiresAt <= clock() ||
+        state.approvalConsumedAt != null ||
+        state.authorizationId != null
+      ) {
+        return response.status(409).json({
+          error: 'The order preview is no longer current'
+        });
+      }
+
+      const claims = {
+        userId,
+        conversationId,
+        requestId: randomUUID(),
+        confirmationId,
+        previewTotal: state.previewTotal,
+        approvalKind: 'button',
+        approvalId,
+        toolCallId,
+        authorizationId: randomUUID(),
+        expiresAt: expiresAt.toISOString()
+      };
+      return response.status(200).json({
+        approvalToken: signOrderAuthorization(claims, toolApprovalSecret)
+      });
+    } catch (error) {
+      return next(error);
+    }
+  });
 
   const handleChatRequest = async (request, response) => {
     let timeout;
@@ -569,6 +889,25 @@ export function createChatRouter(options = {}) {
     if (clientDisconnected) {
       timeout.cancel(new Error('Chat client disconnected'));
     }
+    const conversationId = body.data.id;
+    const userId = String(request.authenticatedUser._id);
+    const buttonAuthorization = body.data.orderApprovalToken
+      ? verifyOrderAuthorization(
+          body.data.orderApprovalToken,
+          toolApprovalSecret,
+          clock()
+        )
+      : null;
+    if (
+      body.data.orderApprovalToken &&
+      (!buttonAuthorization ||
+        buttonAuthorization.approvalKind !== 'button' ||
+        buttonAuthorization.userId !== userId ||
+        buttonAuthorization.conversationId !== conversationId)
+    ) {
+      return response.status(400).json({ error: 'Invalid order approval' });
+    }
+    const requestId = buttonAuthorization?.requestId || randomUUID();
     const reportFailure = createChatFailureReporter(logger);
     const mcpStartedAt = performance.now();
     let mcpClient;
@@ -581,14 +920,84 @@ export function createChatRouter(options = {}) {
     let outputStarted = false;
     let retryingModel;
     try {
+      const lastUserMessage = getLastUserMessage(messages);
+      const lastUserMessageId = lastUserMessage?.id;
+      const previousApprovalState = await withChatTimeout(
+        orderApprovalStore.getState(userId, conversationId),
+        timeout
+      );
+      const isNewUserMessage =
+        typeof lastUserMessageId === 'string' &&
+        lastUserMessageId !== previousApprovalState?.lastUserMessageId;
+      const userAffirmative =
+        isNewUserMessage &&
+        isExplicitAffirmative(getUserMessageText(lastUserMessage));
+      const approvedButton = getApprovedPlaceOrder(messages);
+      const now = clock();
+      let orderAuthorization;
+      if (
+        previousApprovalState &&
+        previousApprovalState.previewExpiresAt &&
+        new Date(previousApprovalState.previewExpiresAt) > now &&
+        previousApprovalState.approvalConsumedAt == null &&
+        previousApprovalState.authorizationId == null
+      ) {
+        const buttonMatchesPreview =
+          buttonAuthorization?.confirmationId ===
+            previousApprovalState.confirmationId &&
+          buttonAuthorization?.previewTotal ===
+            previousApprovalState.previewTotal &&
+          buttonAuthorization?.expiresAt ===
+            new Date(previousApprovalState.previewExpiresAt).toISOString() &&
+          buttonAuthorization?.requestId !==
+            previousApprovalState.previewRequestId &&
+          approvedButton?.confirmationId ===
+            previousApprovalState.confirmationId &&
+          approvedButton?.approvalId === buttonAuthorization.approvalId &&
+          approvedButton?.toolCallId === buttonAuthorization.toolCallId;
+        if (buttonAuthorization && !buttonMatchesPreview) {
+          return response.status(409).json({
+            error: 'The order preview is no longer current'
+          });
+        }
+        const messageMatchesPreview =
+          userAffirmative &&
+          previousApprovalState.previewTotal <= 2000 &&
+          previousApprovalState.previewRequestId !== requestId;
+        if (buttonMatchesPreview || messageMatchesPreview) {
+          const approvalKind = buttonMatchesPreview ? 'button' : 'message';
+          orderAuthorization = buttonMatchesPreview
+            ? buttonAuthorization
+            : {
+              userId,
+              conversationId,
+              requestId,
+              confirmationId: previousApprovalState.confirmationId,
+              previewTotal: previousApprovalState.previewTotal,
+              approvalKind,
+              authorizationId: randomUUID(),
+              expiresAt: new Date(
+                previousApprovalState.previewExpiresAt
+              ).toISOString()
+            };
+        }
+      }
+      if (typeof lastUserMessageId === 'string') {
+        await withChatTimeout(
+          orderApprovalStore.setLastUserMessageId(
+            userId,
+            conversationId,
+            lastUserMessageId
+          ),
+          timeout
+        );
+      }
       mcpClient = await withChatTimeout(
         createMcpClient({
           transport: {
             type: 'http',
             url: mcpUrl,
-            headers: {
-              Authorization: request.get('authorization')
-            }
+            headers: { Authorization: request.get('authorization') }
           },
           initializationOptions: {
             signal: timeout.controller.signal,
@@ -617,12 +1026,39 @@ export function createChatRouter(options = {}) {
         );
       }
 
+      const { place_order: remotePlaceOrder, ...remoteTools } = tools;
+      const { execute: _executeRemotePlaceOrder, ...placeOrderDefinition } =
+        remotePlaceOrder;
       const agentTools = wrapToolErrors(
         {
-          ...tools,
+          ...remoteTools,
           place_order: {
-            ...tools.place_order,
-            needsApproval: true
+            ...placeOrderDefinition,
+            needsApproval: async (input) => {
+              if (
+                orderAuthorization?.approvalKind !== 'message' ||
+                input?.confirmation_id !== orderAuthorization.confirmationId
+              ) {
+                return true;
+              }
+              const state = await orderApprovalStore.getState(
+                userId,
+                conversationId
+              );
+              return !(
+                state?.previewTotal <= 2000 &&
+                isUsablePreview(
+                  state,
+                  input.confirmation_id,
+                  requestId,
+                  clock()
+                )
+              );
+            },
+            execute: async (input) =>
+              placeOrderService(userId, input.confirmation_id, {
+                confirmHighValue: input.confirm_high_value === true
+              })
           }
         },
         (toolName, durationMs) => {
@@ -631,6 +1067,78 @@ export function createChatRouter(options = {}) {
             toolName,
             durationMs
           });
+        },
+        {
+          beforeExecute: async (toolName, input, toolOptions) => {
+            if (toolName === 'add_to_cart') {
+              await orderApprovalStore.invalidateUserPreviews(userId);
+              return input;
+            }
+            if (toolName !== 'place_order') return input;
+
+            if (
+              !orderAuthorization ||
+              input?.confirmation_id !== orderAuthorization.confirmationId
+            ) {
+              throw new Error('A current order approval is required');
+            }
+            if (
+              orderAuthorization.approvalKind === 'button' &&
+              (approvedButton?.approvalId !== orderAuthorization.approvalId ||
+                approvedButton?.toolCallId !== toolOptions?.toolCallId)
+            ) {
+              throw new Error('The order confirmation button approval is invalid');
+            }
+            if (
+              orderAuthorization.approvalKind === 'message' &&
+              (!userAffirmative || orderAuthorization.previewTotal > 2000)
+            ) {
+              throw new Error('A current order approval is required');
+            }
+
+            const state = await orderApprovalStore.getState(
+              userId,
+              conversationId
+            );
+            if (
+              !isUsablePreview(
+                state,
+                input.confirmation_id,
+                requestId,
+                clock()
+              ) ||
+              state.previewTotal !== orderAuthorization.previewTotal
+            ) {
+              throw new Error('The order preview is no longer current');
+            }
+            const consumed =
+              await orderApprovalStore.consumeChatAuthorization(
+                orderAuthorization
+              );
+            if (!consumed) {
+              throw new Error('The order approval has expired or was already used');
+            }
+
+            return {
+              ...input,
+              confirm_high_value:
+                orderAuthorization.approvalKind === 'button' &&
+                orderAuthorization.previewTotal > 2000
+            };
+          },
+          afterExecute: async (toolName, result) => {
+            if (toolName !== 'preview_order') return;
+            const preview = result?.structuredContent ?? result;
+            await orderApprovalStore.recordPreview({
+              userId,
+              conversationId,
+              requestId,
+              messageId: lastUserMessageId,
+              confirmationId: preview?.confirmationId,
+              total: preview?.total,
+              expiresAt: preview?.expiresAt
+            });
+          }
         }
       );
       const validatedMessages = await safeValidateUIMessages({
@@ -647,6 +1155,7 @@ export function createChatRouter(options = {}) {
         primaryModel: model,
         fallbackModel,
         abortSignal: timeout.controller.signal,
+        firstOutputTimeoutMs,
         hasOutputStarted: () => outputStarted,
         waitBeforeRetry,
         onProviderFailure: (error, failedModel, attempt) => {
@@ -677,6 +1186,13 @@ export function createChatRouter(options = {}) {
           tools: agentTools
         }),
         tools: agentTools,
+        providerOptions: {
+          google: {
+            thinkingConfig: {
+              thinkingLevel: 'low'
+            }
+          }
+        },
         stopWhen: stepCountIs(MAX_AGENT_STEPS),
         experimental_toolApprovalSecret: toolApprovalSecret,
         abortSignal: timeout.controller.signal,

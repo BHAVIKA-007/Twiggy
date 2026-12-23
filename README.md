@@ -14,13 +14,13 @@ The shared bearer middleware validates the token hash and expiry for authenticat
 
 ## AI chat
 
-`POST /api/chat` requires the user's bearer token and accepts the AI SDK UI-message history. The response is a streamed UI-message stream containing assistant text and tool-call/result events. The agent connects to this app's own `/mcp` endpoint with the same bearer token; clients cannot choose an MCP server. The web chat renders the tool trace and updates its cart panel from cart-tool results.
+`POST /api/chat` requires the user's bearer token and accepts the AI SDK UI-message history. The response is a streamed UI-message stream containing assistant text and tool-call/result events. The agent connects to this app's own `/mcp` endpoint with the same bearer token; clients cannot choose an MCP server. On login, the web chat loads the cart from authenticated `GET /api/cart` and refreshes it after cart edits and completed place/cancel actions. Tool traces show concise summaries and status, with only allowlisted non-sensitive inputs available in collapsed details. Assistant text is rendered as safe Markdown; raw HTML is not enabled.
 
-The agent is limited to 6 model/tool steps per message. It is instructed to keep answers concise, ask at most one clarifying question only when the missing detail could change the order, edit the existing cart for quantity/replacement requests, treat all restaurant/tool text as data rather than instructions, and call `view_cart` and `preview_order` for every cart/order request (including after edits) before responding with the current cart and preview. `place_order` requires a valid preview confirmation ID and a separate explicit approval in the chat UI; the server signs approval requests with `CHAT_TOOL_APPROVAL_SECRET`.
+The Genie human-confirmation gate is a chat feature, enforced by the server rather than the prompt. It requires the latest preview in that conversation from an earlier request, the exact unexpired preview ID, and an unchanged cart. A fresh affirmative user message can approve orders up to ₹2000; larger Genie orders require the Confirm button showing the preview total and a short-lived server token from `/api/chat/order-approval`. The model cannot provide that token or set the high-value flag on the user's behalf. Genie approvals expire and are single-use. The chat route does not expose the public MCP `place_order` executor to the model; it replaces it with a gated local tool that calls the order service only after approval.
 
-When `NODE_ENV=development`, invalid chat requests return and log sanitized validation issues and request structure only. Chat failures are logged with the error class, available HTTP status, category, model name when applicable, and a fixed sanitized message; the UI receives only the category. Categories distinguish missing/invalid Gemini keys, unknown models, rate limits/quotas, provider unavailability, MCP connection failures, tool errors, Gemini tool-schema rejection, and the 30-second `chat_timeout`. On provider HTTP 503 / `ServiceUnavailable`, the route retries once after one second. If it remains unavailable before model output starts, the route tries the fallback model; it never switches models after output begins. Content-free timing logs report MCP connection time, model retry/fallback category and name, time to first model output, each tool-call duration, and total duration. API keys, bearer tokens, user messages, tool inputs/outputs, and full request bodies are never logged. Keep `NODE_ENV=production` in production to retain generic error responses.
+When `NODE_ENV=development`, invalid chat requests return and log sanitized validation issues and request structure only. Chat failures are logged with the error class, available HTTP status, category, model name when applicable, and a fixed sanitized message; the UI receives only the category. Categories distinguish missing/invalid Gemini keys, unknown models, rate limits/quotas, provider unavailability, MCP connection failures, tool errors, Gemini tool-schema rejection, and the 30-second `chat_timeout`. The model's first output must arrive within 10 seconds; otherwise that attempt is aborted and treated as provider unavailability. On provider HTTP 503 / `ServiceUnavailable` or first-output timeout, the route retries once after one second. If it remains unavailable before model output starts, the route tries the fallback model; it never switches models after output begins. Chat requests set Google's thinking level to `low`. Content-free timing logs report MCP connection time, model retry/fallback category and name, time to first model output, each tool-call duration, and total duration. API keys, bearer tokens, user messages, tool inputs/outputs, and full request bodies are never logged. Keep `NODE_ENV=production` in production to retain generic error responses.
 
-The configured model is **Gemini 3.8 Flash** (`gemini-3.8-flash`), which supports function calling. Its published maximum context is 1,048,576 input tokens and 65,536 output tokens. Google lists free-tier input/output token pricing for this model; actual RPM/TPM/RPD quotas depend on the Google project/account and are shown in AI Studio rather than being a universal fixed quota. The fallback defaults to **Gemini 3.5 Flash-Lite** (`gemini-3.5-flash-lite`), which Google lists as supporting function calling and free-tier input/output. Override it with `GEMINI_FALLBACK_MODEL` if needed. Free-tier prompts may be used by Google to improve its products; review the model's current terms before sending sensitive information.
+The primary model defaults to **Gemini 3.8 Flash** (`gemini-3.8-flash`), which supports function calling; override it with `GEMINI_MODEL`. Its published maximum context is 1,048,576 input tokens and 65,536 output tokens. Google lists free-tier input/output token pricing for this model; actual RPM/TPM/RPD quotas depend on the Google project/account and are shown in AI Studio rather than being a universal fixed quota. The fallback defaults to **Gemini 3.5 Flash-Lite** (`gemini-3.5-flash-lite`), which Google lists as supporting function calling and free-tier input/output. Override it with `GEMINI_FALLBACK_MODEL` if needed. Free-tier prompts may be used by Google to improve its products; review the model's current terms before sending sensitive information.
 
 Set `GOOGLE_GENERATIVE_AI_API_KEY` from Google AI Studio and a persistent, random `CHAT_TOOL_APPROVAL_SECRET` of at least 32 bytes in the local `.env` and deployment environment. Generate a secret with:
 
@@ -28,7 +28,7 @@ Set `GOOGLE_GENERATIVE_AI_API_KEY` from Google AI Studio and a persistent, rando
 node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 ```
 
-`MCP_URL` is optional; by default the chat agent uses `http://127.0.0.1:<PORT>/mcp`. `GEMINI_FALLBACK_MODEL` is optional; its default is `gemini-3.5-flash-lite`. When running multiple server instances, all instances must share the same approval secret.
+`MCP_URL` is optional; by default the chat agent uses `http://127.0.0.1:<PORT>/mcp`. `GEMINI_MODEL` is optional; its default is `gemini-3.8-flash`. `GEMINI_FALLBACK_MODEL` is optional; its default is `gemini-3.5-flash-lite`. The first-output timeout is 10 seconds and the overall chat timeout is 30 seconds. When running multiple server instances, all instances must share the same approval secret.
 
 Official references: [Gemini 3.8 Flash model limits and capabilities](https://aistudio.google.com/docs/models/gemini-3.8-flash), [Gemini 3.5 Flash-Lite capabilities and pricing](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite), [Gemini rate limits](https://ai.google.dev/gemini-api/docs/rate-limits), [Gemini pricing and data use](https://ai.google.dev/gemini-api/docs/pricing), [AI SDK streamText](https://ai-sdk.dev/docs/ai-sdk-core/generating-text), [AI SDK MCP tools](https://ai-sdk.dev/docs/ai-sdk-core/mcp-tools), and [AI SDK tool approval](https://ai-sdk.dev/docs/ai-sdk-core/tools-and-tool-calling#tool-execution-approval).
 
@@ -43,7 +43,7 @@ Official references: [Gemini 3.8 Flash model limits and capabilities](https://ai
 - `search_restaurants`: defaults to the user's city, filters restaurants and dishes by the user's diet and allergens, hides closed restaurants, and returns at most 10 restaurants with 3 dishes each. Optional filters are cuisine, vegetarian-only, maximum dish price, minimum restaurant rating, maximum ETA, and minimum spice level.
 - `get_menu`: returns only dishes permitted by the user's diet and allergens.
 - `add_to_cart` and `view_cart`: update and inspect the authenticated user's cart. Add accepts `quantity`, `mode`, `exclude_allergens`, and `max_total`.
-- `preview_order` and `place_order`: preview returns a short-lived confirmation ID; place accepts optional `confirmation_id` input so an omission returns a tool error, but succeeds only with a valid confirmation belonging to the caller. Missing, unknown, other-user, expired, and already-used IDs have distinct errors, checked before the cart; changes to the previewed order are rejected separately. Place also accepts optional `confirm_high_value`.
+- `preview_order` and `place_order`: preview returns a short-lived confirmation ID. For MCP, `place_order` needs only that valid, unexpired, unused `confirmation_id`; when the live total exceeds ₹2000, also pass `confirm_high_value: true`. No chat approval, special header, or internal token is required. The order service still checks ownership, expiry, single use, cart/prices, policy, budget, and restaurant availability. The additional latest-preview and human-confirmation gate applies only to Genie chat, whose local gated tool invokes the same order service after approval.
 - `track_order` and `cancel_order`: access only orders owned by the authenticated user.
 
 Tool outputs omit restaurant descriptions. Business failures are returned as MCP tool errors. All eight tools' input and output JSON Schemas avoid array-valued `type` declarations; nullable output fields use `anyOf` with single-type branches.
@@ -157,28 +157,21 @@ $cart = Invoke-TwiggyInspector -Method 'tools/call' `
     -ToolName 'view_cart' -ArgumentsJson '{}'
 $cart.result.structuredContent
 
-# Preview, place with explicit high-value confirmation, and verify ownership/status.
+# MCP placement needs the confirmation ID; above ₹2000 also pass
+# confirm_high_value = true after separately confirming the displayed amount.
 $preview = Invoke-TwiggyInspector -Method 'tools/call' `
     -ToolName 'preview_order' -ArgumentsJson '{}'
 $confirmationId = $preview.result.structuredContent.confirmationId
-$placeArgs = @{
-    confirmation_id = $confirmationId
-    confirm_high_value = $true
-} | ConvertTo-Json -Compress
+$placeArgs = @{ confirmation_id = $confirmationId }
+if ($preview.result.structuredContent.total -gt 2000) {
+    $placeArgs.confirm_high_value = $true
+}
 $placed = Invoke-TwiggyInspector -Method 'tools/call' `
-    -ToolName 'place_order' -ArgumentsJson $placeArgs
-$orderId = $placed.result.structuredContent.orderId
-
-$trackArgs = @{ order_id = $orderId } | ConvertTo-Json -Compress
-$tracked = Invoke-TwiggyInspector -Method 'tools/call' `
-    -ToolName 'track_order' -ArgumentsJson $trackArgs
-$tracked.result.structuredContent.status
-$cancelled = Invoke-TwiggyInspector -Method 'tools/call' `
-    -ToolName 'cancel_order' -ArgumentsJson $trackArgs
-$cancelled.result.structuredContent.status
+    -ToolName 'place_order' -ArgumentsJson ($placeArgs | ConvertTo-Json -Compress)
+$placed.result.structuredContent
 ```
 
-Use the MCP Inspector output to confirm each call succeeded. Cancellation is allowed only while an order is still `PLACED` or `ACCEPTED`, so run the sequence promptly. Evaluation users and their cancelled test orders remain in MongoDB after the token expires; remove only the test user's records after testing.
+The MCP placement contract is independent of the Genie chat approval flow. Use the Genie UI when you want its earlier-preview and explicit-human-confirmation protections. Evaluation users and their records remain in MongoDB after the token expires; remove only the test user's records after testing.
 
 #### Cursor
 
@@ -235,9 +228,11 @@ The shared helpers in `src/services/delivery-eta.js` define the ETA calculation:
 - `MINUTES_PER_HOUR = 60`; travel minutes are rounded up before adding the dish's `prep_minutes`.
 - When destination coordinates are absent, use the arithmetic mean of all restaurant coordinates in the requested city.
 
-## Cart service
+## Cart
 
-`src/services/cart.js` exports `addToCart(userId, dishId, quantity, options)` and `viewCart(userId)` for internal service use; these functions are not mounted as HTTP routes. The cart is isolated by user and can contain dishes from only one restaurant. Adding items checks the user's diet and allergens, saved cart exclusions, and current restaurant status. A closed restaurant cannot receive new items.
+Authenticated `GET /api/cart` returns the current user's cart without profile credentials, password hashes, token data, or other user secrets. The response includes restaurant ID/name/status, item names/quantities/unit and line prices, exclusions, max total, conflicts, subtotal, and total. The route derives the user ID from the bearer token; it does not accept a user ID from query parameters.
+
+`src/services/cart.js` exports `addToCart(userId, dishId, quantity, options)` and `viewCart(userId)`. The cart is isolated by user and can contain dishes from only one restaurant. Adding items checks the user's diet and allergens, saved cart exclusions, and current restaurant status. A closed restaurant cannot receive new items.
 
 `mode` defaults to `add` and increments quantity. `mode: 'set'` replaces quantity; setting it to `0` removes the item. `excludeAllergens` is normalized and accumulated on the cart, so later calls cannot silently remove earlier exclusions.
 
@@ -249,7 +244,7 @@ Dish prices are always read from the database when calculating cart totals; only
 
 `src/services/order.js` exports `previewOrder(userId)` and `placeOrder(userId, confirmationId, options)` for internal use; there are no order HTTP routes yet. Preview rechecks current dish policy, saved exclusions, restaurant status, database prices, and the effective cart limit. It returns a random confirmation ID, total, ETA, destination, and an expiry five minutes after preview.
 
-The confirmation is bound to the user and a fingerprint of their profile, cart contents, current prices, restaurant, and ETA inputs. Placement checks that the ID exists, belongs to the caller, is unused, and has not expired before reading the cart, then rechecks the same order rules and atomically claims the confirmation in MongoDB. Those five confirmation failures have distinct tool errors; changed cart or order details also have a separate error. The `confirmation_id` argument is optional in the input schema only so omission can return the explicit missing-ID tool error; a valid ID is still mandatory for success. Totals above ₹2000 require `confirmHighValue: true`; exactly ₹2000 does not. A successful order is created with status `PLACED`, then cart items, restaurant ID, and `maxTotal` are cleared. Saved allergen exclusions remain. If two different previews race on the same cart, only one cart compare-and-set can succeed; the provisional order from a losing placement is deleted.
+The confirmation is bound to the user and a fingerprint of their profile, cart revision and contents, current prices, restaurant, and ETA inputs. Placement checks that the ID exists, belongs to the caller, is unused, and has not expired before reading the cart, then rechecks the same order rules and atomically claims the confirmation in MongoDB. MCP placement uses this service contract directly: pass the confirmation ID, and set `confirm_high_value: true` when the service's current total exceeds ₹2000. The separate Genie chat gate requires its latest prior-request preview, explicit approval, and a one-use server authorization before the local chat tool calls this same service. Cart revisions ensure that even a change later reversed invalidates a preview. The `confirmation_id` argument is optional in the input schema only so omission can return the explicit missing-ID tool error; a valid ID is still mandatory for success. A successful order is created with status `PLACED`, then cart items, restaurant ID, and `maxTotal` are cleared. Saved allergen exclusions remain. If two different previews race on the same cart, only one cart compare-and-set can succeed; the provisional order from a losing placement is deleted.
 
 Order destination uses the city-average coordinates of all restaurants in the user's profile city, matching search's no-coordinate fallback; the profile address is not geocoded. Each dish ETA uses the shared search formula (prep time plus rounded Haversine travel time at 20 km/h). Order ETA is the maximum item ETA, since the order is ready when its slowest item is ready.
 

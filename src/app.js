@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import authRouter from './routes/auth.js';
+import defaultCartRouter from './routes/cart.js';
 import defaultChatRouter from './routes/chat.js';
 import evalRouter from './routes/eval.js';
 import mcpRouter from './routes/mcp.js';
@@ -21,7 +22,8 @@ function isApiPath(requestPath) {
 
 export function createApp({
   webDistPath = defaultWebDistPath,
-  chatRouter = defaultChatRouter
+  chatRouter = defaultChatRouter,
+  cartRouter = defaultCartRouter
 } = {}) {
   const app = express();
   const resolvedWebDistPath = path.resolve(webDistPath);
@@ -35,6 +37,7 @@ export function createApp({
 
   app.use('/auth', authRouter);
   app.use('/api/eval', evalRouter);
+  app.use('/api/cart', cartRouter);
   app.use('/api/chat', chatRouter);
   app.use('/mcp', createMcpExpressApp({ host: '0.0.0.0' }), mcpRouter);
   app.use('/profile', profileRouter);

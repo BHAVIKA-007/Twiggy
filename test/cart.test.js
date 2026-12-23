@@ -121,6 +121,8 @@ function createFixture({
       query(() => {
         const cart = {
           ...update.$set,
+          revision: (state.carts.get(String(userId))?.revision || 0) +
+            (update.$inc?.revision || 0),
           items: update.$set.items.map((item) => ({ ...item })),
           excludeAllergens: [...update.$set.excludeAllergens]
         };

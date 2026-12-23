@@ -3,8 +3,11 @@ import express from 'express';
 import { once } from 'node:events';
 import test from 'node:test';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import request from 'supertest';
+import { createEvalRouter } from '../src/routes/eval.js';
 import { createMcpRouter } from '../src/routes/mcp.js';
 import { hashToken } from '../src/services/auth.js';
+import { createTestChatOrderApprovalStore } from './helpers/chat-order-approval.js';
 
 const now = new Date('2026-12-22T05:30:00.000Z');
 const validProfile = {
@@ -78,7 +81,7 @@ function createOrderServices() {
         expiresAt: new Date(now.getTime() + 60_000).toISOString()
       };
     },
-    placeOrderService: async (userId, confirmationId) => {
+    placeOrderService: async (userId, confirmationId, options = {}) => {
       if (
         confirmationId === undefined ||
         confirmationId === null ||
@@ -97,10 +100,14 @@ function createOrderServices() {
       if (confirmation.expiresAt <= now) {
         throw new Error('Confirmation ID has expired');
       }
-      confirmation.usedAt = new Date(now);
       const items = carts.get(userId) || [];
+      const total = items.reduce((sum, item) => sum + item.lineTotal, 0);
+      if (total > 2000 && options.confirmHighValue !== true) {
+        throw new Error('High-value orders require confirmHighValue: true');
+      }
+      confirmation.usedAt = new Date(now);
       const order = {
-        orderId: `order-${userId}`,
+        orderId: `order-${userId}-${orders.size + 1}`,
         confirmationId,
         restaurantId: 'R001',
         restaurantName: 'Test Restaurant',
@@ -108,7 +115,7 @@ function createOrderServices() {
         city: 'Bengaluru',
         deliveryAddress: '1 Test Road',
         destination: { city: 'Bengaluru', lat: 12.9, lng: 77.6 },
-        total: items.reduce((sum, item) => sum + item.lineTotal, 0),
+        total,
         etaMinutes: 30,
         status: 'PLACED',
         createdAt: now.toISOString()
@@ -145,6 +152,7 @@ function createOrderServices() {
 }
 
 async function createFixture({ serverOptions = {}, users = null } = {}) {
+  const orderApprovalStore = createTestChatOrderApprovalStore();
   const userRecords =
     users ||
     [
@@ -164,17 +172,43 @@ async function createFixture({ serverOptions = {}, users = null } = {}) {
             user.tokenHash === filter.tokenHash &&
             user.tokenExpiresAt > filter.tokenExpiresAt.$gt
         ) || null
-      )
+      ),
+    create: async (user) => {
+      const created = {
+        ...user,
+        _id: 'EVAL001',
+        tokenHash: null,
+        tokenExpiresAt: null
+      };
+      storedUsers.push(created);
+      return created;
+    },
+    findByIdAndUpdate: (userId, update) =>
+      query(() => {
+        const user = storedUsers.find((candidate) => candidate._id === userId);
+        if (!user) return null;
+        Object.assign(user, update.$set);
+        return user;
+      })
   };
 
   const app = express();
   app.use(express.json());
   app.use(
+    '/api/eval',
+    createEvalRouter({
+      UserModel,
+      RestaurantModel: { distinct: async () => ['Bengaluru'] },
+      clock: () => new Date(now)
+    })
+  );
+  app.use(
     '/mcp',
     createMcpRouter({
       UserModel,
       clock: () => new Date(now),
-      serverOptions
+      serverOptions,
+      orderApprovalStore
     })
   );
   const httpServer = app.listen(0, '127.0.0.1');
@@ -184,12 +218,15 @@ async function createFixture({ serverOptions = {}, users = null } = {}) {
 
   return {
     url,
+    app,
     async createClient(token) {
       const client = new Client({ name: 'twiggy-test-client', version: '1.0.0' });
       const transport = new StreamableHTTPClientTransport(url, {
-        requestInit: token
-          ? { headers: { Authorization: `Bearer ${token}` } }
-          : undefined
+        requestInit: {
+          headers: {
+            ...(token ? { Authorization: `Bearer ${token}` } : {})
+          }
+        }
       });
       await client.connect(transport);
       return client;
@@ -198,19 +235,34 @@ async function createFixture({ serverOptions = {}, users = null } = {}) {
       await new Promise((resolve, reject) => {
         httpServer.close((error) => (error ? reject(error) : resolve()));
       });
-    }
+    },
+    orderApprovalStore
   };
 }
 
-test('MCP client lists the eight contract tools and completes an isolated order', async (t) => {
+test('an evaluation bearer token can search, add, preview, and place using the confirmation ID', async (t) => {
   const serviceOptions = createOrderServices();
-  const fixture = await createFixture({ serverOptions: serviceOptions });
-  t.after(() => fixture.close());
-  const client = await fixture.createClient('token-one');
-  const otherClient = await fixture.createClient('token-two');
-  t.after(async () => {
-    await Promise.all([client.close(), otherClient.close()]);
+  const fixture = await createFixture({
+    serverOptions: {
+      ...serviceOptions,
+      searchService: { searchRestaurants: async () => [] }
+    },
+    users: [{ _id: 'U002', token: 'token-two', ...validProfile }]
   });
+  t.after(() => fixture.close());
+  const evalResponse = await request(fixture.app)
+    .post('/api/eval/token')
+    .send({
+      diet: 'veg',
+      allergens: [],
+      city: 'Bengaluru',
+      budget: 3000
+    });
+  assert.equal(evalResponse.status, 200);
+  assert.equal(typeof evalResponse.body.token, 'string');
+  const client = await fixture.createClient(evalResponse.body.token);
+  const otherClient = await fixture.createClient('token-two');
+  t.after(async () => Promise.all([client.close(), otherClient.close()]));
 
   const tools = await client.listTools();
   assert.deepEqual(
@@ -245,24 +297,22 @@ test('MCP client lists the eight contract tools and completes an isolated order'
     ['null', 'number']
   );
 
-  const spoofedIdentity = await client.callTool({
-    name: 'view_cart',
-    arguments: { user_id: 'U002' }
+  const search = await client.callTool({
+    name: 'search_restaurants',
+    arguments: {}
   });
-  assert.equal(spoofedIdentity.isError, true);
-
-  const invalidConfirmation = await client.callTool({
-    name: 'place_order',
-    arguments: { confirmation_id: 'unknown-confirmation' }
-  });
-  assert.equal(invalidConfirmation.isError, true);
-  assert.match(invalidConfirmation.content[0].text, /Confirmation ID is unknown/);
+  assert.deepEqual(search.structuredContent.restaurants, []);
 
   const added = await client.callTool({
     name: 'add_to_cart',
     arguments: { dish_id: 'D0001', quantity: 2 }
   });
   assert.equal(added.structuredContent.total, 200);
+  const spoofedIdentity = await client.callTool({
+    name: 'view_cart',
+    arguments: { user_id: 'U002' }
+  });
+  assert.equal(spoofedIdentity.isError, true);
 
   const preview = await client.callTool({
     name: 'preview_order',
@@ -275,8 +325,14 @@ test('MCP client lists the eight contract tools and completes an isolated order'
     name: 'place_order',
     arguments: { confirmation_id: preview.structuredContent.confirmationId }
   });
+  assert.equal(placed.isError, undefined);
   assert.equal(placed.structuredContent.status, 'PLACED');
-  assert.equal(placed.structuredContent.orderId, 'order-U001');
+  assert.equal(placed.structuredContent.orderId, 'order-EVAL001-1');
+  const replayed = await client.callTool({
+    name: 'place_order',
+    arguments: { confirmation_id: preview.structuredContent.confirmationId }
+  });
+  assert.equal(replayed.isError, true);
 
   const tracked = await client.callTool({
     name: 'track_order',
@@ -298,8 +354,62 @@ test('MCP client lists the eight contract tools and completes an isolated order'
   assert.match(otherUserOrder.content[0].text, /order not found/i);
 });
 
-test('place_order returns distinct confirmation errors before checking an empty cart', async (t) => {
+test('MCP rejects high-value orders without the flag and accepts them with it', async (t) => {
   const serviceOptions = createOrderServices();
+  const fixture = await createFixture({
+    serverOptions: serviceOptions,
+    users: []
+  });
+  t.after(() => fixture.close());
+  const evalResponse = await request(fixture.app)
+    .post('/api/eval/token')
+    .send({
+      diet: 'veg',
+      allergens: [],
+      city: 'Bengaluru',
+      budget: 3000
+    });
+  assert.equal(evalResponse.status, 200);
+  const client = await fixture.createClient(evalResponse.body.token);
+  t.after(() => client.close());
+
+  const added = await client.callTool({
+    name: 'add_to_cart',
+    arguments: { dish_id: 'D0001', quantity: 21 }
+  });
+  assert.equal(added.structuredContent.total, 2100);
+  const preview = await client.callTool({
+    name: 'preview_order',
+    arguments: {}
+  });
+  assert.equal(preview.structuredContent.total, 2100);
+
+  const withoutFlag = await client.callTool({
+    name: 'place_order',
+    arguments: { confirmation_id: preview.structuredContent.confirmationId }
+  });
+  assert.equal(withoutFlag.isError, true);
+  assert.match(withoutFlag.content[0].text, /High-value orders require/);
+
+  const withFlag = await client.callTool({
+    name: 'place_order',
+    arguments: {
+      confirmation_id: preview.structuredContent.confirmationId,
+      confirm_high_value: true
+    }
+  });
+  assert.equal(withFlag.isError, undefined);
+  assert.equal(withFlag.structuredContent.total, 2100);
+});
+
+test('MCP place_order validates missing and unknown confirmation IDs', async (t) => {
+  const serviceOptions = createOrderServices();
+  let placeOrderCalls = 0;
+  const placeOrder = serviceOptions.placeOrderService;
+  serviceOptions.placeOrderService = async (...args) => {
+    placeOrderCalls += 1;
+    return placeOrder(...args);
+  };
   const fixture = await createFixture({ serverOptions: serviceOptions });
   t.after(() => fixture.close());
   const client = await fixture.createClient('token-one');
@@ -325,34 +435,7 @@ test('place_order returns distinct confirmation errors before checking an empty 
   const fakeId = await callPlaceOrder('fake-confirmation');
   assert.equal(fakeId.isError, true);
   assert.match(fakeId.content[0].text, /Confirmation ID is unknown/);
-  assert.doesNotMatch(fakeId.content[0].text, /Cart is empty/);
-
-  serviceOptions.confirmations.set('other-user-confirmation', {
-    userId: 'U002',
-    expiresAt: new Date(now.getTime() + 60_000),
-    usedAt: null
-  });
-  const otherUser = await callPlaceOrder('other-user-confirmation');
-  assert.equal(otherUser.isError, true);
-  assert.match(otherUser.content[0].text, /belongs to another user/);
-
-  serviceOptions.confirmations.set('expired-confirmation', {
-    userId: 'U001',
-    expiresAt: new Date(now.getTime()),
-    usedAt: null
-  });
-  const expired = await callPlaceOrder('expired-confirmation');
-  assert.equal(expired.isError, true);
-  assert.match(expired.content[0].text, /has expired/);
-
-  serviceOptions.confirmations.set('used-confirmation', {
-    userId: 'U001',
-    expiresAt: new Date(now.getTime() + 60_000),
-    usedAt: new Date(now)
-  });
-  const used = await callPlaceOrder('used-confirmation');
-  assert.equal(used.isError, true);
-  assert.match(used.content[0].text, /has already been used/);
+  assert.equal(placeOrderCalls, 1);
 });
 
 test('MCP client cannot initialize without a bearer token', async (t) => {

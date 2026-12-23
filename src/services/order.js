@@ -134,6 +134,7 @@ function fingerprintFor(snapshot) {
     },
     destination: snapshot.destination,
     cart: {
+      revision: snapshot.cartRevision,
       restaurantId: snapshot.cart.restaurantId,
       excludeAllergens: snapshot.excludeAllergens,
       maxTotal: snapshot.maxTotal,
@@ -189,6 +190,10 @@ export function createOrderService({
       'Saved allergen exclusions'
     );
     const maxTotal = cart.maxTotal === undefined ? null : cart.maxTotal;
+    const cartRevision = cart.revision === undefined ? 0 : cart.revision;
+    if (!Number.isSafeInteger(cartRevision) || cartRevision < 0) {
+      throw new Error('Cart revision is invalid');
+    }
     if (maxTotal !== null && (!Number.isFinite(maxTotal) || maxTotal <= 0)) {
       throw new Error('Saved cart maxTotal is invalid');
     }
@@ -304,6 +309,7 @@ export function createOrderService({
     return {
       user,
       cart,
+      cartRevision,
       restaurant,
       items,
       total,
@@ -409,6 +415,10 @@ export function createOrderService({
         {
           _id: snapshot.cart._id,
           userId: snapshot.user._id,
+          revision:
+            snapshot.cart.revision === undefined
+              ? { $exists: false }
+              : snapshot.cartRevision,
           restaurantId: snapshot.cart.restaurantId,
           items: snapshot.cart.items,
           excludeAllergens: snapshot.cart.excludeAllergens,
@@ -419,7 +429,8 @@ export function createOrderService({
             restaurantId: null,
             items: [],
             maxTotal: null
-          }
+          },
+          $inc: { revision: 1 }
         },
         { returnDocument: 'after', runValidators: true }
       )
