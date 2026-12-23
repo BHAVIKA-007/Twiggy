@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -91,11 +92,13 @@ test('parseArguments supports IDs, limits, and an explicit billing tier', () => 
     '--limit',
     '25',
     '--billing-tier',
-    'free'
+    'free',
+    '--retry-errors'
   ]);
   assert.deepEqual(parsed.ids, ['1', '2', 'hi-1']);
   assert.equal(parsed.limit, 25);
   assert.equal(parsed.billingTier, 'free');
+  assert.equal(parsed.retryErrors, true);
 });
 
 test('default evaluation input contains all 40 English and five Hinglish cases', async () => {
@@ -415,6 +418,153 @@ test('runner retries HTTP 429 and 503, answers one clarification, and persists r
     );
     assert.match(await readFile(summaryPath, 'utf8'), /Task success rate/);
     assert.deepEqual(JSON.parse(await readFile(resultsPath, 'utf8')).results[0].id, 4);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('runner applies the inter-intent delay once between attempted intents', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'twiggy-eval-pacing-'));
+  const delays = [];
+  let tokenCount = 0;
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith('/api/eval/token')) {
+      tokenCount += 1;
+      return Response.json({ token: 'fixture-eval-token' });
+    }
+    return sseMessage('I will make a suitable choice.', `assistant-${tokenCount}`, usage());
+  };
+
+  try {
+    const report = await runEvaluation({
+      intents: [
+        {
+          id: 'pace-1',
+          profile: { diet: 'veg', allergens: [], city: 'Pune' },
+          text: 'First intent',
+          expect: { asks_clarifying_question: true }
+        },
+        {
+          id: 'pace-2',
+          profile: { diet: 'veg', allergens: [], city: 'Pune' },
+          text: 'Second intent',
+          expect: { asks_clarifying_question: true }
+        }
+      ],
+      resultsPath: join(directory, 'results.json'),
+      summaryPath: join(directory, 'summary.md'),
+      database: validDatabase(),
+      fetchImpl,
+      requestIntervalMs: 0,
+      intentDelayMs: 8000,
+      delayFn: async (milliseconds) => delays.push(milliseconds)
+    });
+
+    assert.equal(report.results.length, 2);
+    assert.equal(delays.length, 1);
+    assert.ok(delays[0] > 7000 && delays[0] <= 8000);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('runner honors provider retry-delay hints and reports exhausted rate limits separately', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'twiggy-eval-rate-limit-'));
+  const delays = [];
+  let chatRequests = 0;
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith('/api/eval/token')) {
+      return Response.json({ token: 'fixture-eval-token' });
+    }
+    chatRequests += 1;
+    return new Response(
+      chatRequests === 1
+        ? JSON.stringify({
+            error: { details: [{ retryDelay: '1.5s' }] }
+          })
+        : '',
+      { status: 429, headers: { 'content-type': 'application/json' } }
+    );
+  };
+
+  try {
+    const report = await runEvaluation({
+      intents: [
+        {
+          id: 'rate-limited',
+          profile: { diet: 'veg', allergens: [], city: 'Pune' },
+          text: 'Test rate limit handling',
+          expect: { asks_clarifying_question: true }
+        }
+      ],
+      resultsPath: join(directory, 'results.json'),
+      summaryPath: join(directory, 'summary.md'),
+      database: validDatabase(),
+      fetchImpl,
+      requestIntervalMs: 0,
+      intentDelayMs: 0,
+      maxRetries: 0,
+      rateLimitRetries: 2,
+      delayFn: async (milliseconds) => delays.push(milliseconds)
+    });
+
+    assert.equal(chatRequests, 3);
+    assert.deepEqual(delays, [1500, 2000]);
+    assert.equal(report.results[0].status, 'rate_limited');
+    assert.equal(report.results[0].errorCategory, 'rate_limit_or_quota');
+    assert.equal(report.summary.rateLimitedRuns, 1);
+    assert.equal(report.summary.erroredRuns, 0);
+    assert.match(formatSummaryMarkdown(report), /rate-limited/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('retry-errors reruns only errored intents from the results file', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'twiggy-eval-retry-errors-'));
+  const resultsPath = join(directory, 'results.json');
+  const summaryPath = join(directory, 'summary.md');
+  const intents = ['errored', 'rate-limited', 'timed-out'].map((id) => ({
+    id,
+    profile: { diet: 'veg', allergens: [], city: 'Pune' },
+    text: `Intent ${id}`,
+    expect: { asks_clarifying_question: true }
+  }));
+  const previous = intents.map((intent, index) => ({
+    id: intent.id,
+    intentHash: createHash('sha256')
+      .update(JSON.stringify(intent))
+      .digest('hex'),
+    status: ['errored', 'rate_limited', 'timed_out'][index],
+    success: null,
+    violations: []
+  }));
+  await writeFile(resultsPath, JSON.stringify({ results: previous }));
+  const requestedUrls = [];
+
+  try {
+    const report = await runEvaluation({
+      intents,
+      retryErrors: true,
+      resultsPath,
+      summaryPath,
+      database: validDatabase(),
+      fetchImpl: async (url) => {
+        requestedUrls.push(String(url));
+        if (String(url).endsWith('/api/eval/token')) {
+          return Response.json({ token: 'fixture-eval-token' });
+        }
+        return sseMessage('I will choose one.', 'assistant-retry', usage());
+      },
+      requestIntervalMs: 0,
+      intentDelayMs: 0,
+      delayFn: async () => {}
+    });
+
+    assert.equal(requestedUrls.length, 2);
+    assert.equal(report.results.find((result) => result.id === 'errored').status, 'completed');
+    assert.equal(report.results.find((result) => result.id === 'rate-limited').status, 'rate_limited');
+    assert.equal(report.results.find((result) => result.id === 'timed-out').status, 'timed_out');
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

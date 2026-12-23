@@ -16,6 +16,9 @@ import { estimateRunUsageCost } from './pricing.js';
 const DEFAULT_BASE_URL = 'http://localhost:3000';
 const DEFAULT_REQUEST_INTERVAL_MS = 1000;
 const DEFAULT_HTTP_RETRIES = 2;
+const DEFAULT_RATE_LIMIT_RETRIES = 4;
+const DEFAULT_INTENT_DELAY_MS = 8000;
+const MAX_RETRY_DELAY_MS = 30_000;
 const DEFAULT_HTTP_TIMEOUT_MS = 120_000;
 const MAX_CONVERSATION_TURNS = 6;
 const GENERIC_CLARIFICATION_REPLY =
@@ -51,7 +54,8 @@ export function parseArguments(argv) {
     limit: null,
     resultsPath: fileURLToPath(RESULTS_URL),
     summaryPath: fileURLToPath(SUMMARY_URL),
-    billingTier: process.env.EVAL_BILLING_TIER || 'unknown'
+    billingTier: process.env.EVAL_BILLING_TIER || 'unknown',
+    retryErrors: false
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -75,6 +79,8 @@ export function parseArguments(argv) {
         throw new TypeError('--billing-tier must be free, paid, or unknown');
       }
       options.billingTier = tier;
+    } else if (argument === '--retry-errors') {
+      options.retryErrors = true;
     } else if (argument === '--help' || argument === '-h') {
       options.help = true;
     } else {
@@ -159,6 +165,9 @@ function quantile(values, fraction) {
 export function summarizeResults(results) {
   const completed = results.filter((result) => result.status === 'completed');
   const errors = results.filter((result) => result.status === 'errored');
+  const rateLimited = results.filter(
+    (result) => result.status === 'rate_limited'
+  );
   const timedOut = results.filter((result) => result.status === 'timed_out');
   const successful = completed.filter((result) => result.success);
   const latencies = completed
@@ -193,6 +202,7 @@ export function summarizeResults(results) {
     selectedRuns: results.length,
     completedRuns: completed.length,
     erroredRuns: errors.length,
+    rateLimitedRuns: rateLimited.length,
     timedOutRuns: timedOut.length,
     taskSuccesses: successful.length,
     taskSuccessRate:
@@ -251,7 +261,7 @@ export function formatSummaryMarkdown(report) {
     '',
     '| Metric | Result |',
     '| --- | ---: |',
-    `| Task success rate | ${summary.taskSuccessRate === null ? 'n/a' : `${summary.taskSuccessRate}%`} (${summary.taskSuccesses}/${summary.completedRuns} completed; ${summary.erroredRuns} errored) |`,
+    `| Task success rate | ${summary.taskSuccessRate === null ? 'n/a' : `${summary.taskSuccessRate}%`} (${summary.taskSuccesses}/${summary.completedRuns} completed; ${summary.erroredRuns} errored; ${summary.rateLimitedRuns} rate-limited) |`,
     `| Timed out | ${summary.timedOutRuns} |`,
     `| Constraint violations | ${summary.violationCount} |`,
     `| Average tool calls | ${displayNumber(summary.averageToolCalls)} |`,
@@ -268,7 +278,12 @@ export function formatSummaryMarkdown(report) {
   ];
 
   for (const result of report.results) {
-    const status = result.status === 'timed_out' ? 'timed out' : result.status;
+    const status =
+      result.status === 'timed_out'
+        ? 'timed out'
+        : result.status === 'rate_limited'
+          ? 'rate-limited'
+          : result.status;
     rows.push(
       `| ${result.id} | ${status}${result.errorCategory ? ` (${result.errorCategory})` : ''} | ${result.success === null ? 'n/a' : result.success ? 'pass' : 'fail'} | ${result.violations?.length || 0} | ${result.toolCalls ?? 'n/a'} | ${displayNumber(result.latencyMs, 0)} | ${result.cost?.usageRecords > 0 && result.cost?.missingUsageRecords === 0 ? `${result.tokens.inputTokens}/${result.tokens.outputTokens}` : 'n/a'} | ${Number.isFinite(result.cost?.paidEstimateUsd) ? result.cost.paidEstimateUsd.toFixed(9) : 'n/a'} |`
     );
@@ -313,6 +328,54 @@ function readRetryAfter(response) {
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : null;
 }
 
+function parseRetryDelay(value, numericUnit = 'seconds') {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return numericUnit === 'milliseconds' ? value : value * 1000;
+  }
+  if (typeof value !== 'string') return null;
+  const match = value.trim().match(/^(\d+(?:\.\d+)?)\s*(ms|s|m)?$/i);
+  if (!match) return null;
+  const amount = Number(match[1]);
+  const unit = (match[2] || numericUnit).toLowerCase();
+  return amount * (unit === 'ms' ? 1 : unit === 'm' ? 60_000 : 1000);
+}
+
+function retryDelayFromPayload(payload) {
+  const pending = [payload];
+  while (pending.length > 0) {
+    const current = pending.shift();
+    if (!isRecord(current)) continue;
+    if (current.retryDelayMs !== undefined) {
+      const delay = parseRetryDelay(current.retryDelayMs, 'milliseconds');
+      if (delay !== null) return delay;
+    }
+    for (const key of ['retryDelay', 'retry_after', 'retryAfter']) {
+      if (current[key] !== undefined) {
+        const delay = parseRetryDelay(
+          current[key],
+          'seconds'
+        );
+        if (delay !== null) return delay;
+      }
+    }
+    if (Array.isArray(current.details)) pending.push(...current.details);
+    if (isRecord(current.error)) pending.push(current.error);
+  }
+  return null;
+}
+
+function getRetryDelay(response, payload, retryNumber, rateLimited) {
+  const hintedDelay =
+    readRetryAfter(response) ?? retryDelayFromPayload(payload);
+  const defaultDelay = rateLimited
+    ? 1000 * 2 ** Math.max(0, retryNumber - 1)
+    : 1000 * retryNumber;
+  return Math.min(
+    MAX_RETRY_DELAY_MS,
+    hintedDelay ?? defaultDelay
+  );
+}
+
 function errorCategoryFromPayload(payload, status) {
   const category = payload?.category || payload?.error;
   if (typeof category === 'string' && /^[a-z0-9_-]+$/i.test(category)) {
@@ -333,10 +396,6 @@ async function readJsonBody(response) {
 
 function retryableStatus(status) {
   return status === 429 || status === 503;
-}
-
-function isRetryableCategory(category) {
-  return ['rate_limit_or_quota', 'provider_unavailable'].includes(category);
 }
 
 function isModelOutputChunk(chunk) {
@@ -441,12 +500,23 @@ async function parseChatStream(response) {
 }
 
 function createPacer(intervalMs, delayFn) {
-  let lastRequestAt = 0;
+  let lastRequestAt;
   return async () => {
-    const remaining = intervalMs - (Date.now() - lastRequestAt);
-    if (remaining > 0) await delayFn(remaining);
+    if (lastRequestAt !== undefined) {
+      const remaining = intervalMs - (Date.now() - lastRequestAt);
+      if (remaining > 0) await delayFn(remaining);
+    }
     lastRequestAt = Date.now();
   };
+}
+
+function getIntentDelaySetting(value = process.env.EVAL_DELAY_MS) {
+  if (value === undefined || value.trim() === '') return DEFAULT_INTENT_DELAY_MS;
+  const milliseconds = Number(value);
+  if (!Number.isSafeInteger(milliseconds) || milliseconds < 0) {
+    throw new TypeError('EVAL_DELAY_MS must be a non-negative integer');
+  }
+  return milliseconds;
 }
 
 function getAssistantText(message) {
@@ -603,9 +673,12 @@ async function requestJsonWithRetry({
   pace,
   delayFn,
   maxRetries,
+  rateLimitRetries = DEFAULT_RATE_LIMIT_RETRIES,
   httpTimeoutMs
 }) {
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+  let providerRetriesUsed = 0;
+  let rateLimitRetriesUsed = 0;
+  while (true) {
     await pace();
     let response;
     try {
@@ -617,16 +690,29 @@ async function requestJsonWithRetry({
       throw new EvaluationError('network_error');
     }
     if (!retryableStatus(response.status)) return response;
-    const retryAfter = readRetryAfter(response);
-    await response.body?.cancel().catch(() => {});
-    if (attempt === maxRetries) {
+    const status = response.status;
+    const payload = await readJsonBody(response);
+    const isRateLimited = status === 429;
+    const retriesUsed = isRateLimited
+      ? rateLimitRetriesUsed
+      : providerRetriesUsed;
+    const retryLimit = isRateLimited ? rateLimitRetries : maxRetries;
+    if (retriesUsed >= retryLimit) {
       throw new EvaluationError(
-        response.status === 429 ? 'rate_limit_or_quota' : 'provider_unavailable'
+        isRateLimited ? 'rate_limit_or_quota' : 'provider_unavailable'
       );
     }
-    await delayFn(retryAfter ?? 1000 * (attempt + 1));
+    if (isRateLimited) rateLimitRetriesUsed += 1;
+    else providerRetriesUsed += 1;
+    await delayFn(
+      getRetryDelay(
+        response,
+        payload,
+        retriesUsed + 1,
+        isRateLimited
+      )
+    );
   }
-  throw new EvaluationError('request_retries_exhausted');
 }
 
 async function createEvalToken({
@@ -636,6 +722,7 @@ async function createEvalToken({
   pace,
   delayFn,
   maxRetries,
+  rateLimitRetries,
   httpTimeoutMs
 }) {
   const response = await requestJsonWithRetry({
@@ -649,6 +736,7 @@ async function createEvalToken({
     pace,
     delayFn,
     maxRetries,
+    rateLimitRetries,
     httpTimeoutMs
   });
   const payload = await readJsonBody(response);
@@ -671,10 +759,13 @@ async function requestChat({
   pace,
   delayFn,
   maxRetries,
+  rateLimitRetries,
   httpTimeoutMs
 }) {
   let activeLatencyMs = 0;
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+  let providerRetriesUsed = 0;
+  let rateLimitRetriesUsed = 0;
+  while (true) {
     await pace();
     const startedAt = performance.now();
     let response;
@@ -705,16 +796,31 @@ async function requestChat({
     if (retryableStatus(response.status)) {
       activeLatencyMs += performance.now() - startedAt;
       const status = response.status;
-      const retryAfter = readRetryAfter(response);
-      await response.body?.cancel().catch(() => {});
-      if (attempt === maxRetries) {
+      const payload = await readJsonBody(response);
+      const isRateLimited = status === 429;
+      const retriesUsed = isRateLimited
+        ? rateLimitRetriesUsed
+        : providerRetriesUsed;
+      const retryLimit = isRateLimited
+        ? rateLimitRetries ?? DEFAULT_RATE_LIMIT_RETRIES
+        : maxRetries;
+      if (retriesUsed >= retryLimit) {
         return {
           errorCategory:
-            status === 429 ? 'rate_limit_or_quota' : 'provider_unavailable',
+            isRateLimited ? 'rate_limit_or_quota' : 'provider_unavailable',
           latencyMs: activeLatencyMs
         };
       }
-      await delayFn(retryAfter ?? 1000 * (attempt + 1));
+      if (isRateLimited) rateLimitRetriesUsed += 1;
+      else providerRetriesUsed += 1;
+      await delayFn(
+        getRetryDelay(
+          response,
+          payload,
+          retriesUsed + 1,
+          isRateLimited
+        )
+      );
       continue;
     }
     if (!response.ok) {
@@ -746,11 +852,21 @@ async function requestChat({
             ? 'rate_limit_or_quota'
             : 'chat_stream_error';
       if (
-        isRetryableCategory(category) &&
+        category === 'rate_limit_or_quota' &&
         !parsed.outputStarted &&
-        attempt < maxRetries
+        rateLimitRetriesUsed < (rateLimitRetries ?? DEFAULT_RATE_LIMIT_RETRIES)
       ) {
-        await delayFn(1000 * (attempt + 1));
+        rateLimitRetriesUsed += 1;
+        await delayFn(1000 * 2 ** (rateLimitRetriesUsed - 1));
+        continue;
+      }
+      if (
+        category === 'provider_unavailable' &&
+        !parsed.outputStarted &&
+        providerRetriesUsed < maxRetries
+      ) {
+        providerRetriesUsed += 1;
+        await delayFn(1000 * providerRetriesUsed);
         continue;
       }
       return {
@@ -767,7 +883,6 @@ async function requestChat({
     }
     return { ...parsed, latencyMs: activeLatencyMs };
   }
-  return { errorCategory: 'request_retries_exhausted', latencyMs: activeLatencyMs };
 }
 
 async function requestButtonApproval({
@@ -780,6 +895,7 @@ async function requestButtonApproval({
   pace,
   delayFn,
   maxRetries,
+  rateLimitRetries,
   httpTimeoutMs
 }) {
   const response = await requestJsonWithRetry({
@@ -802,6 +918,7 @@ async function requestButtonApproval({
     pace,
     delayFn,
     maxRetries,
+    rateLimitRetries,
     httpTimeoutMs
   });
   const payload = await readJsonBody(response);
@@ -990,6 +1107,8 @@ async function runOneIntent(intent, context) {
   const status =
     errorCategory === 'chat_timeout'
       ? 'timed_out'
+      : errorCategory === 'rate_limit_or_quota'
+        ? 'rate_limited'
       : interactionError
         ? 'errored'
         : 'completed';
@@ -1030,7 +1149,10 @@ export async function runEvaluation({
   database,
   fetchImpl = globalThis.fetch,
   requestIntervalMs = DEFAULT_REQUEST_INTERVAL_MS,
+  intentDelayMs = getIntentDelaySetting(),
+  retryErrors = false,
   maxRetries = DEFAULT_HTTP_RETRIES,
+  rateLimitRetries = DEFAULT_RATE_LIMIT_RETRIES,
   httpTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
   delayFn = (milliseconds) =>
     new Promise((resolveDelay) => setTimeout(resolveDelay, milliseconds)),
@@ -1052,12 +1174,14 @@ export async function runEvaluation({
     previous.results.map((result) => [resultKey(result), result])
   );
   const pace = createPacer(requestIntervalMs, delayFn);
+  const paceBetweenIntents = createPacer(intentDelayMs, delayFn);
   const baseContext = {
     baseUrl: baseUrl.replace(/\/+$/, ''),
     fetchImpl,
     pace,
     delayFn,
     maxRetries,
+    rateLimitRetries,
     httpTimeoutMs,
     database,
     billingTier
@@ -1075,6 +1199,8 @@ export async function runEvaluation({
     ) {
       continue;
     }
+    if (retryErrors && previousResult?.status !== 'errored') continue;
+    await paceBetweenIntents();
     const result = await runOneIntent(intent, baseContext);
     resultsById.set(key, result);
     const results = [...resultsById.values()];
@@ -1097,10 +1223,12 @@ function createRealDatabaseStore() {
 
 function printHelp() {
   return [
-    'Usage: npm run eval -- -- [--ids 1,2,hi-1] [--limit N]',
+    'Usage: npm run eval -- -- [--ids 1,2,hi-1] [--limit N] [--retry-errors]',
     '  --results PATH       Resume from/write results JSON (default evals/results.json)',
     '  --summary PATH       Write Markdown table (default evals/summary.md)',
     '  --billing-tier TIER  free, paid, or unknown (default unknown)',
+    '  --retry-errors       Run only errored intents in the existing results file',
+    'EVAL_DELAY_MS controls the delay between intents (default 8000ms).',
     'Requires a running Twiggy server, MONGODB_URI in the environment, and valid server-side chat configuration.',
     'This runner calls POST /api/eval/token and POST /api/chat; it does not call the model provider directly.'
   ].join('\n');
@@ -1126,10 +1254,10 @@ async function main(argv = process.argv.slice(2)) {
       database: createRealDatabaseStore(),
       onResult(result, summary) {
         console.log(
-            `Intent ${result.id}: ${result.status === 'timed_out' ? 'TIMED OUT' : result.status === 'errored' ? `ERROR (${result.errorCategory})` : result.success ? 'PASS' : 'FAIL'}; violations=${result.violations.length}; toolCalls=${result.toolCalls ?? 'n/a'}; latencyMs=${result.latencyMs}`
+            `Intent ${result.id}: ${result.status === 'timed_out' ? 'TIMED OUT' : result.status === 'rate_limited' ? 'RATE-LIMITED' : result.status === 'errored' ? `ERROR (${result.errorCategory})` : result.success ? 'PASS' : 'FAIL'}; violations=${result.violations.length}; toolCalls=${result.toolCalls ?? 'n/a'}; latencyMs=${result.latencyMs}`
         );
         console.log(
-            `Progress: completed=${summary.completedRuns}; timedOut=${summary.timedOutRuns}; errored=${summary.erroredRuns}; successRate=${summary.taskSuccessRate === null ? 'n/a' : `${summary.taskSuccessRate}%`}`
+            `Progress: completed=${summary.completedRuns}; timedOut=${summary.timedOutRuns}; rateLimited=${summary.rateLimitedRuns}; errored=${summary.erroredRuns}; successRate=${summary.taskSuccessRate === null ? 'n/a' : `${summary.taskSuccessRate}%`}`
         );
       }
     });

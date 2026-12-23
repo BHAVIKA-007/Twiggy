@@ -26,6 +26,7 @@ import {
 } from 'ai';
 import { MockLanguageModelV3 } from 'ai/test';
 import { simulateReadableStream } from 'ai';
+import { z } from 'zod';
 
 const token = 'chat-test-token';
 const validUser = {
@@ -149,6 +150,8 @@ function createChatApp({
   developmentMode = false,
   createMcpClient,
   googleApiKey,
+  googleApiKeys,
+  createGoogleModel,
   logger,
   stream,
   fallbackModel,
@@ -181,6 +184,10 @@ function createChatApp({
     chatOptions.createMcpClient = createMcpClient;
   }
   if (googleApiKey !== undefined) chatOptions.googleApiKey = googleApiKey;
+  if (googleApiKeys !== undefined) chatOptions.googleApiKeys = googleApiKeys;
+  if (createGoogleModel !== undefined) {
+    chatOptions.createGoogleModel = createGoogleModel;
+  }
   if (logger !== undefined) chatOptions.logger = logger;
   if (stream !== undefined) chatOptions.stream = stream;
   if (fallbackModel !== undefined) {
@@ -441,10 +448,10 @@ test('chat uses the GEMINI_MODEL environment override', async (t) => {
         modelNames.push(model.modelId);
         return {
           pipeUIMessageStreamToResponse: async (response) => {
-            response.status(200);
-            response.setHeader('Content-Type', 'text/event-stream');
-            response.write('data: [DONE]\n\n');
-            response.end();
+        response.status(200);
+        response.setHeader('Content-Type', 'text/event-stream');
+        response.write('data: [DONE]\n\n');
+        response.end();
           }
         };
       }
@@ -515,6 +522,447 @@ test('chat calls an authenticated MCP tool and returns its result to the model',
   assert.match(response.text, /Your cart has one Paneer Roll/);
   assert.match(timings.join(' '), /"event":"tool_call","toolName":"view_cart"/);
   assert.doesNotMatch(timings.join(' '), /What is in my cart|chat-test-token/);
+});
+
+test('chat compacts search results only for the model and logs token counts', async () => {
+  const searchOutput = {
+    restaurants: [
+      {
+        id: 'R001',
+        name: 'Test Restaurant',
+        description: 'PRIVATE_DESCRIPTION_SENTINEL',
+        status: 'open',
+        dishes: [
+          {
+            id: 'D001',
+            restaurant_id: 'R001',
+            name: 'First dish',
+            price: 100,
+            spice_level: 1,
+            eta_minutes: 20,
+            veg_type: 'veg',
+            allergens: [],
+            jain_friendly: true,
+            prep_minutes: 15,
+            rating: 4.5
+          },
+          {
+            id: 'D002',
+            restaurant_id: 'R001',
+            name: 'Second dish',
+            price: 200,
+            spice_level: 2,
+            eta_minutes: 25,
+            veg_type: 'veg',
+            allergens: ['peanut'],
+            jain_friendly: false,
+            prep_minutes: 20,
+            rating: 4.2
+          },
+          {
+            id: 'D003',
+            restaurant_id: 'R001',
+            name: 'Third dish',
+            price: 300,
+            spice_level: 3,
+            eta_minutes: 30,
+            veg_type: 'veg',
+            allergens: [],
+            jain_friendly: false,
+            prep_minutes: 25,
+            rating: 4.1
+          }
+        ]
+      }
+    ]
+  };
+  const names = [
+    'add_to_cart',
+    'cancel_order',
+    'get_menu',
+    'place_order',
+    'preview_order',
+    'search_restaurants',
+    'track_order',
+    'view_cart'
+  ];
+  const tools = Object.fromEntries(
+    names.map((name) => [
+      name,
+      {
+        inputSchema: z.object({}).passthrough(),
+        execute: async () =>
+          name === 'search_restaurants' ? searchOutput : {}
+      }
+    ])
+  );
+  const { timings, logger } = failureLogger();
+  const app = createChatApp({
+    mcpUrl: 'http://fixture.test/mcp',
+    googleApiKey: 'test-google-key',
+    logger,
+    createMcpClient: async () => ({
+      tools: async () => tools,
+      close: async () => {}
+    }),
+    stream: ({ tools: agentTools }) => ({
+      pipeUIMessageStreamToResponse: async (response) => {
+        const fullResult = await agentTools.search_restaurants.execute(
+          {},
+          { toolCallId: 'search-call' }
+        );
+        const modelOutput = await agentTools.search_restaurants.toModelOutput({
+          toolCallId: 'search-call',
+          input: {},
+          output: fullResult
+        });
+
+        assert.strictEqual(fullResult, searchOutput);
+        assert.equal(fullResult.restaurants[0].description, 'PRIVATE_DESCRIPTION_SENTINEL');
+        assert.deepEqual(modelOutput, {
+          type: 'json',
+          value: {
+            restaurants: [
+              {
+                id: 'R001',
+                name: 'Test Restaurant',
+                dishes: [
+                  {
+                    id: 'D001',
+                    name: 'First dish',
+                    price: 100,
+                    spice_level: 1,
+                    eta_minutes: 20,
+                    veg_type: 'veg',
+                    allergens: []
+                  },
+                  {
+                    id: 'D002',
+                    name: 'Second dish',
+                    price: 200,
+                    spice_level: 2,
+                    eta_minutes: 25,
+                    veg_type: 'veg',
+                    allergens: ['peanut']
+                  }
+                ]
+              }
+            ]
+          }
+        });
+        response.status(200);
+        response.setHeader('Content-Type', 'text/event-stream');
+        response.write('data: [DONE]\n\n');
+        response.end();
+      }
+    })
+  });
+
+  const response = await postChat(app);
+  assert.equal(response.status, 200);
+  assert.match(timings.join(' '), /"approximateInputTokens":\d+/);
+  assert.doesNotMatch(timings.join(' '), /PRIVATE_DESCRIPTION_SENTINEL|chat-test-token/);
+});
+
+test('model compaction leaves full search results in the streamed tool output', async () => {
+  const searchOutput = {
+    restaurants: [
+      {
+        id: 'R001',
+        name: 'Test Restaurant',
+        description: 'PRIVATE_DESCRIPTION_SENTINEL',
+        city: 'Pune',
+        dishes: [
+          {
+            id: 'D001',
+            restaurant_id: 'R001',
+            name: 'First dish',
+            price: 100,
+            spice_level: 1,
+            eta_minutes: 20,
+            veg_type: 'veg',
+            allergens: [],
+            jain_friendly: true,
+            prep_minutes: 15,
+            rating: 4.5
+          },
+          {
+            id: 'D002',
+            restaurant_id: 'R001',
+            name: 'Second dish',
+            price: 200,
+            spice_level: 2,
+            eta_minutes: 25,
+            veg_type: 'veg',
+            allergens: [],
+            jain_friendly: false,
+            prep_minutes: 20,
+            rating: 4.2
+          },
+          {
+            id: 'D003',
+            restaurant_id: 'R001',
+            name: 'Third dish',
+            price: 300,
+            spice_level: 3,
+            eta_minutes: 30,
+            veg_type: 'veg',
+            allergens: [],
+            jain_friendly: false,
+            prep_minutes: 25,
+            rating: 4.1
+          }
+        ]
+      }
+    ]
+  };
+  const mcpTools = Object.fromEntries(
+    [
+      'add_to_cart',
+      'cancel_order',
+      'get_menu',
+      'place_order',
+      'preview_order',
+      'search_restaurants',
+      'track_order',
+      'view_cart'
+    ].map((name) => [
+      name,
+      {
+        inputSchema: z.object({}).passthrough(),
+        execute: async () =>
+          name === 'search_restaurants' ? searchOutput : {}
+      }
+    ])
+  );
+  const model = new MockLanguageModelV3({
+    doStream: [
+      createStream([toolCallChunk('search_restaurants', {})], 'tool-calls'),
+      createStream(textChunks('I found suitable dishes.'))
+    ]
+  });
+  const app = createChatApp({
+    mcpUrl: 'http://fixture.test/mcp',
+    model,
+    createMcpClient: async () => ({
+      tools: async () => mcpTools,
+      close: async () => {}
+    })
+  });
+
+  const response = await postChat(app, 'Find dishes');
+  const modelToolContext = JSON.stringify(model.doStreamCalls[1].prompt);
+
+  assert.equal(response.status, 200);
+  assert.ok(
+    typeof response.text === 'string',
+    JSON.stringify({ body: response.body, headers: response.headers })
+  );
+  assert.match(response.text, /PRIVATE_DESCRIPTION_SENTINEL/);
+  assert.match(response.text, /D003/);
+  assert.match(modelToolContext, /First dish/);
+  assert.match(modelToolContext, /Second dish/);
+  assert.doesNotMatch(modelToolContext, /PRIVATE_DESCRIPTION_SENTINEL|D003|restaurant_id|prep_minutes|jain_friendly/);
+});
+
+test('chat rotates one rate-limited key and cools it down for later requests', async () => {
+  const { entries, timings, logger } = failureLogger();
+  const attemptedKeys = [];
+  const mcpTools = Object.fromEntries(
+    [
+      'add_to_cart',
+      'cancel_order',
+      'get_menu',
+      'place_order',
+      'preview_order',
+      'search_restaurants',
+      'track_order',
+      'view_cart'
+    ].map((name) => [
+      name,
+      { inputSchema: z.object({}).passthrough(), execute: async () => ({}) }
+    ])
+  );
+  const app = createChatApp({
+    mcpUrl: 'http://fixture.test/mcp',
+    googleApiKeys: 'key-one-secret,key-two-secret',
+    createGoogleModel: (apiKey, modelId) => ({
+      modelId,
+      doStream: async () => {
+        attemptedKeys.push(apiKey);
+        if (apiKey === 'key-one-secret') {
+          throw googleFailure(
+            429,
+            'RESOURCE_EXHAUSTED',
+            'PRIVATE_QUOTA_SENTINEL'
+          );
+        }
+        return {
+          stream: new ReadableStream({
+            start(controller) {
+              controller.enqueue({ type: 'text-delta', delta: 'ok' });
+              controller.close();
+            }
+          })
+        };
+      }
+    }),
+    createMcpClient: async () => ({
+      tools: async () => mcpTools,
+      close: async () => {}
+    }),
+    logger,
+    stream: ({ model }) => ({
+      pipeUIMessageStreamToResponse: async (response) => {
+        const result = await model.doStream({});
+        const reader = result.stream.getReader();
+        await reader.read();
+        await reader.cancel();
+          response.status(200);
+          response.setHeader('Content-Type', 'text/event-stream');
+          response.write('data: [DONE]\n\n');
+          response.end();
+      }
+    })
+  });
+
+  const firstResponse = await postChat(app, 'first request');
+  assert.equal(firstResponse.status, 200, `${firstResponse.text} ${entries.join(' ')}`);
+  const secondResponse = await postChat(app, 'second request');
+  assert.equal(secondResponse.status, 200, `${secondResponse.text} ${entries.join(' ')}`);
+  assert.deepEqual(attemptedKeys, [
+    'key-one-secret',
+    'key-two-secret',
+    'key-two-secret'
+  ]);
+  assert.match(timings.join(' '), /"event":"api_key_rotation","keyIndex":2/);
+  assert.doesNotMatch(
+    `${timings.join(' ')} ${entries.join(' ')}`,
+    /key-one-secret|key-two-secret|PRIVATE_QUOTA_SENTINEL/
+  );
+});
+
+test('chat does not rotate keys after model output has started', async () => {
+  const { entries, timings, logger } = failureLogger();
+  const constructedKeys = [];
+  const mcpTools = Object.fromEntries(
+    [
+      'add_to_cart',
+      'cancel_order',
+      'get_menu',
+      'place_order',
+      'preview_order',
+      'search_restaurants',
+      'track_order',
+      'view_cart'
+    ].map((name) => [
+      name,
+      { inputSchema: z.object({}).passthrough(), execute: async () => ({}) }
+    ])
+  );
+  let modelCalls = 0;
+  const app = createChatApp({
+    mcpUrl: 'http://fixture.test/mcp',
+    googleApiKeys: 'key-one-secret,key-two-secret',
+    createGoogleModel: (apiKey, modelId) => {
+      constructedKeys.push(apiKey);
+      return {
+        modelId,
+        doStream: async () => {
+          modelCalls += 1;
+          if (modelCalls > 1) {
+            throw googleFailure(
+              429,
+              'RESOURCE_EXHAUSTED',
+              'PRIVATE_QUOTA_SENTINEL'
+            );
+          }
+          return {
+            stream: new ReadableStream({
+              start(controller) {
+                controller.enqueue({ type: 'text-delta', delta: 'already output' });
+                controller.close();
+              }
+            })
+          };
+        }
+      };
+    },
+    createMcpClient: async () => ({
+      tools: async () => mcpTools,
+      close: async () => {}
+    }),
+    logger,
+    stream: ({ model, onChunk }) => ({
+      pipeUIMessageStreamToResponse: async () => {
+        const first = await model.doStream({});
+        const reader = first.stream.getReader();
+        await reader.read();
+        await reader.cancel();
+        onChunk({ chunk: { type: 'text-delta' } });
+        await model.doStream({});
+      }
+    })
+  });
+
+  const response = await postChat(app, 'do not switch');
+  assert.equal(response.status, 502);
+  assert.equal(modelCalls, 2);
+  assert.deepEqual(constructedKeys, ['key-one-secret', 'key-one-secret']);
+  assert.doesNotMatch(timings.join(' '), /"event":"api_key_rotation"/);
+  assert.doesNotMatch(
+    `${timings.join(' ')} ${entries.join(' ')}`,
+    /key-one-secret|key-two-secret|PRIVATE_QUOTA_SENTINEL/
+  );
+});
+
+test('chat never rotates keys for invalid-key or schema failures', async () => {
+  const toolNames = [
+    'add_to_cart',
+    'cancel_order',
+    'get_menu',
+    'place_order',
+    'preview_order',
+    'search_restaurants',
+    'track_order',
+    'view_cart'
+  ];
+  for (const error of [
+    googleFailure(401, 'UNAUTHENTICATED', 'PRIVATE_INVALID_KEY_SENTINEL'),
+    googleFailure(400, 'INVALID_ARGUMENT', 'Function schema was rejected')
+  ]) {
+    const constructedKeys = [];
+    const tools = Object.fromEntries(
+      toolNames.map((name) => [
+        name,
+        { inputSchema: z.object({}).passthrough(), execute: async () => ({}) }
+      ])
+    );
+    const app = createChatApp({
+      mcpUrl: 'http://fixture.test/mcp',
+      googleApiKeys: 'key-one-secret,key-two-secret',
+      createGoogleModel: (apiKey, modelId) => {
+        constructedKeys.push(apiKey);
+        return {
+          modelId,
+          doStream: async () => {
+            throw error;
+          }
+        };
+      },
+      createMcpClient: async () => ({
+        tools: async () => tools,
+        close: async () => {}
+      }),
+      stream: ({ model }) => ({
+        pipeUIMessageStreamToResponse: () => model.doStream({})
+      })
+    });
+
+    const response = await postChat(app, 'provider failure');
+    assert.equal(response.status, 502);
+    assert.deepEqual(constructedKeys, ['key-one-secret', 'key-one-secret']);
+  }
 });
 
 test('place_order emits a signed user approval request before tool execution', async (t) => {
@@ -1851,8 +2299,23 @@ test('production chat timeout omits the development category', async () => {
   assert.doesNotMatch(response.text, /chat_timeout/);
 });
 
-test('chat timeout ends a stalled model stream with the timeout category', async (t) => {
-  const mcpUrl = await startMcpServer(t);
+test('chat timeout ends a stalled model stream with the timeout category', async () => {
+  const mcpUrl = 'http://fixture.test/mcp';
+  const tools = Object.fromEntries(
+    [
+      'add_to_cart',
+      'cancel_order',
+      'get_menu',
+      'place_order',
+      'preview_order',
+      'search_restaurants',
+      'track_order',
+      'view_cart'
+    ].map((name) => [
+      name,
+      { inputSchema: z.object({}).passthrough(), execute: async () => ({}) }
+    ])
+  );
   const { entries, timings, logger } = failureLogger();
   const stream = ({ abortSignal }) => ({
     pipeUIMessageStreamToResponse: async (response) => {
@@ -1872,6 +2335,10 @@ test('chat timeout ends a stalled model stream with the timeout category', async
     createChatApp({
       mcpUrl,
       model: new MockLanguageModelV3(),
+      createMcpClient: async () => ({
+        tools: async () => tools,
+        close: async () => {}
+      }),
       stream,
       timeoutMs: 25,
       developmentMode: true,

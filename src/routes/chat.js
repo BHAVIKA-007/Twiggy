@@ -1,4 +1,4 @@
-import { google } from '@ai-sdk/google';
+import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createMCPClient } from '@ai-sdk/mcp';
 import { randomUUID } from 'node:crypto';
 import {
@@ -30,6 +30,8 @@ export const MAX_AGENT_STEPS = 6;
 export const CHAT_TIMEOUT_MS = 90_000;
 export const FIRST_OUTPUT_TIMEOUT_MS = 10_000;
 const PROVIDER_RETRY_DELAY_MS = 1_000;
+const RATE_LIMITED_KEY_COOLDOWN_MS = 60_000;
+const MAX_MODEL_SEARCH_DISHES_PER_RESTAURANT = 2;
 
 const TOOL_NAMES = [
   'add_to_cart',
@@ -76,6 +78,82 @@ function getTimeoutSetting(environmentName, defaultValue) {
     throw new TypeError(`${environmentName} must be a positive integer`);
   }
   return timeoutMs;
+}
+
+function getGoogleApiKeys(multipleKeys, singleKey) {
+  const keys =
+    typeof multipleKeys === 'string'
+      ? multipleKeys
+          .split(',')
+          .map((key) => key.trim())
+          .filter(Boolean)
+      : [];
+  if (keys.length > 0) return [...new Set(keys)];
+  return typeof singleKey === 'string' && singleKey.trim()
+    ? [singleKey.trim()]
+    : [];
+}
+
+function createGoogleApiKeyPool(keys, now = Date.now) {
+  let nextIndex = 0;
+  const unavailableUntil = new Map();
+
+  return {
+    hasKeys: keys.length > 0,
+    next() {
+      if (keys.length === 0) return null;
+      const currentTime = now();
+      for (let offset = 0; offset < keys.length; offset += 1) {
+        const index = (nextIndex + offset) % keys.length;
+        if ((unavailableUntil.get(index) || 0) > currentTime) continue;
+        nextIndex = (index + 1) % keys.length;
+        return { apiKey: keys[index], index: index + 1 };
+      }
+      return null;
+    },
+    markRateLimited(index) {
+      unavailableUntil.set(
+        index - 1,
+        now() + RATE_LIMITED_KEY_COOLDOWN_MS
+      );
+    }
+  };
+}
+
+function approximateTokenCount(value) {
+  const serialized = typeof value === 'string' ? value : JSON.stringify(value);
+  return Math.ceil(serialized.length / 4);
+}
+
+function compactSearchResultsForModel(output) {
+  const restaurants = Array.isArray(output?.restaurants)
+    ? output.restaurants
+    : [];
+  const restaurantFields = ['id', 'name'];
+  const dishFields = [
+    'id',
+    'name',
+    'price',
+    'spice_level',
+    'eta_minutes',
+    'veg_type',
+    'allergens'
+  ];
+  const pick = (source, fields) =>
+    Object.fromEntries(
+      fields
+        .filter((field) => source?.[field] !== undefined)
+        .map((field) => [field, source[field]])
+    );
+
+  return {
+    restaurants: restaurants.map((restaurant) => ({
+      ...pick(restaurant, restaurantFields),
+      dishes: (Array.isArray(restaurant.dishes) ? restaurant.dishes : [])
+        .slice(0, MAX_MODEL_SEARCH_DISHES_PER_RESTAURANT)
+        .map((dish) => pick(dish, dishFields))
+    }))
+  };
 }
 
 const requestSchema = z
@@ -399,56 +477,95 @@ function createProviderRetryingModel({
   abortSignal,
   firstOutputTimeoutMs,
   hasOutputStarted,
+  onRateLimitFailure = async () => null,
   onProviderFailure,
   onModelFallback,
   waitBeforeRetry
 }) {
   let activeModel = primaryModel;
+  let activeFallbackModel = fallbackModel;
   let fallbackUsed = false;
+  let keyRetryUsed = false;
 
   const doStream = async (...args) => {
-    const attemptedModel = activeModel;
-      const attempt = () =>
-        doStreamWithFirstOutputTimeout({
-          model: attemptedModel,
-          args,
-          parentSignal: abortSignal,
-          timeoutMs: firstOutputTimeoutMs
+    const attempt = (attemptedModel) =>
+      doStreamWithFirstOutputTimeout({
+        model: attemptedModel,
+        args,
+        parentSignal: abortSignal,
+        timeoutMs: firstOutputTimeoutMs
+      });
+    const attemptWithKeyRotation = async (attemptedModel) => {
+      try {
+        return await attempt(attemptedModel);
+      } catch (error) {
+        if (classifyChatFailure(error, 'gemini') !== 'rate_limit_or_quota') {
+          throw error;
+        }
+        const canRotate = !keyRetryUsed && !hasOutputStarted();
+        const replacement = await onRateLimitFailure(error, attemptedModel, {
+          canRotate
         });
+        if (!canRotate || !replacement) throw error;
+
+        const isFallbackAttempt = Boolean(
+          activeFallbackModel &&
+            getModelName(attemptedModel) ===
+              getModelName(activeFallbackModel)
+        );
+        keyRetryUsed = true;
+        activeModel = replacement.primaryModel;
+        activeFallbackModel = replacement.fallbackModel;
+        const retryModel = isFallbackAttempt
+          ? activeFallbackModel
+          : activeModel;
+        try {
+          return await attempt(retryModel);
+        } catch (retryError) {
+          if (
+            classifyChatFailure(retryError, 'gemini') ===
+            'rate_limit_or_quota'
+          ) {
+            await onRateLimitFailure(retryError, retryModel, {
+              canRotate: false
+            });
+          }
+          throw retryError;
+        }
+      }
+    };
+
+    let attemptedModel = activeModel;
     try {
-      return await attempt();
+      return await attemptWithKeyRotation(attemptedModel);
     } catch (firstError) {
+      attemptedModel = activeModel;
       if (!isProviderUnavailable(firstError)) throw firstError;
       onProviderFailure(firstError, attemptedModel, 1);
     }
 
     await waitBeforeRetry(PROVIDER_RETRY_DELAY_MS, abortSignal);
     try {
-      return await attempt();
+      return await attemptWithKeyRotation(attemptedModel);
     } catch (retryError) {
+      attemptedModel = activeModel;
       if (!isProviderUnavailable(retryError)) throw retryError;
       onProviderFailure(retryError, attemptedModel, 2);
 
       if (
-        attemptedModel === primaryModel &&
-        fallbackModel &&
+        activeFallbackModel &&
         !fallbackUsed &&
         !hasOutputStarted() &&
-        getModelName(fallbackModel) !== getModelName(primaryModel)
+        getModelName(activeFallbackModel) !== getModelName(activeModel)
       ) {
         fallbackUsed = true;
-        activeModel = fallbackModel;
-        onModelFallback(fallbackModel);
+        activeModel = activeFallbackModel;
+        onModelFallback(activeFallbackModel);
         try {
-          return await doStreamWithFirstOutputTimeout({
-            model: fallbackModel,
-            args,
-            parentSignal: abortSignal,
-            timeoutMs: firstOutputTimeoutMs
-          });
+          return await attemptWithKeyRotation(activeFallbackModel);
         } catch (fallbackError) {
           if (isProviderUnavailable(fallbackError)) {
-            onProviderFailure(fallbackError, fallbackModel, 1);
+            onProviderFailure(fallbackError, activeFallbackModel, 1);
           }
           throw fallbackError;
         }
@@ -744,6 +861,9 @@ export function createChatRouter(options = {}) {
       `http://127.0.0.1:${process.env.PORT || 3000}/mcp`,
     toolApprovalSecret = process.env.CHAT_TOOL_APPROVAL_SECRET,
     googleApiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY,
+    googleApiKeys = process.env.GOOGLE_GENERATIVE_AI_API_KEYS,
+    createGoogleModel = (apiKey, modelName) =>
+      createGoogleGenerativeAI({ apiKey })(modelName),
     createMcpClient = createMCPClient,
     stream = streamText,
     logger = console,
@@ -760,14 +880,13 @@ export function createChatRouter(options = {}) {
     developmentMode = process.env.NODE_ENV === 'development'
   } = options;
   const hasInjectedModel = Object.hasOwn(options, 'model');
-  const model = hasInjectedModel
-    ? options.model
-    : google(process.env.GEMINI_MODEL?.trim() || CHAT_MODEL);
+  const primaryModelName = process.env.GEMINI_MODEL?.trim() || CHAT_MODEL;
   const fallbackModelName =
     process.env.GEMINI_FALLBACK_MODEL?.trim() || DEFAULT_FALLBACK_MODEL;
-  const fallbackModel =
-    injectedFallbackModel ??
-    (hasInjectedModel ? undefined : google(fallbackModelName));
+  const apiKeyPool = createGoogleApiKeyPool(
+    getGoogleApiKeys(googleApiKeys, googleApiKey)
+  );
+  const injectedModel = hasInjectedModel ? options.model : undefined;
   const router = Router();
   const authenticate = createAuthMiddleware({ UserModel, clock });
 
@@ -824,6 +943,9 @@ export function createChatRouter(options = {}) {
 
   const handleChatRequest = async (request, response) => {
     let timeout;
+    let activeApiKey;
+    let requestPrimaryModel = injectedModel;
+    let requestFallbackModel = injectedFallbackModel;
     let clientDisconnected = false;
     const evaluationMetricsRequested =
       request.get('x-twiggy-eval-metrics') === '1';
@@ -881,7 +1003,7 @@ export function createChatRouter(options = {}) {
       return response.status(400).json({ error: 'Invalid chat messages' });
     }
 
-    if (!hasInjectedModel && !googleApiKey) {
+    if (!hasInjectedModel && !apiKeyPool.hasKeys) {
       const category = reportChatFailure({
         error: new ChatFailure(
           'gemini_key_missing',
@@ -892,6 +1014,33 @@ export function createChatRouter(options = {}) {
         responseStatus: 503
       });
       return sendChatFailure(response, category, developmentMode, 503);
+    }
+    if (!hasInjectedModel) {
+      activeApiKey = apiKeyPool.next();
+      if (!activeApiKey) {
+        const category = reportChatFailure({
+          error: new ChatFailure(
+            'rate_limit_or_quota',
+            new Error('All configured Gemini API keys are cooling down')
+          ),
+          stage: 'gemini',
+          logger,
+          responseStatus: 429
+        });
+        return sendChatFailure(response, category, developmentMode, 429);
+      }
+      requestPrimaryModel = createGoogleModel(
+        activeApiKey.apiKey,
+        primaryModelName
+      );
+      requestFallbackModel = createGoogleModel(
+        activeApiKey.apiKey,
+        fallbackModelName
+      );
+      logChatTiming(logger, 'api_key_selected', {
+        keyIndex: activeApiKey.index,
+        modelName: primaryModelName
+      });
     }
     if (!toolApprovalSecret) {
       return response
@@ -930,6 +1079,7 @@ export function createChatRouter(options = {}) {
     let mcpConnectionMs;
     let mcpConnectionLogged = false;
     let firstModelTokenMs;
+    let approximateInputTokens = 0;
     let toolCallCount = 0;
     let outputStarted = false;
     let retryingModel;
@@ -1046,6 +1196,14 @@ export function createChatRouter(options = {}) {
       const agentTools = wrapToolErrors(
         {
           ...remoteTools,
+          search_restaurants: {
+            ...remoteTools.search_restaurants,
+            toModelOutput: ({ output }) => {
+              const compacted = compactSearchResultsForModel(output);
+              approximateInputTokens += approximateTokenCount(compacted);
+              return { type: 'json', value: compacted };
+            }
+          },
           place_order: {
             ...placeOrderDefinition,
             needsApproval: async (input) => {
@@ -1165,13 +1323,45 @@ export function createChatRouter(options = {}) {
 
       stage = 'gemini';
       const modelStartedAt = performance.now();
+      const modelMessages = await convertToModelMessages(
+        validatedMessages.data,
+        { tools: agentTools }
+      );
+      approximateInputTokens += approximateTokenCount({
+        system: CHAT_SYSTEM_PROMPT,
+        messages: modelMessages,
+        toolNames: Object.keys(agentTools)
+      });
       retryingModel = createProviderRetryingModel({
-        primaryModel: model,
-        fallbackModel,
+        primaryModel: requestPrimaryModel,
+        fallbackModel: requestFallbackModel,
         abortSignal: timeout.controller.signal,
         firstOutputTimeoutMs,
         hasOutputStarted: () => outputStarted,
         waitBeforeRetry,
+        onRateLimitFailure: async (_error, failedModel, { canRotate }) => {
+          if (activeApiKey) apiKeyPool.markRateLimited(activeApiKey.index);
+          if (!canRotate || hasInjectedModel) return null;
+
+          const nextApiKey = apiKeyPool.next();
+          if (!nextApiKey) return null;
+          activeApiKey = nextApiKey;
+          logChatTiming(logger, 'api_key_rotation', {
+            keyIndex: nextApiKey.index,
+            category: 'rate_limit_or_quota',
+            modelName: getModelName(failedModel)
+          });
+          return {
+            primaryModel: createGoogleModel(
+              nextApiKey.apiKey,
+              primaryModelName
+            ),
+            fallbackModel: createGoogleModel(
+              nextApiKey.apiKey,
+              fallbackModelName
+            )
+          };
+        },
         onProviderFailure: (error, failedModel, attempt) => {
           const modelName = getModelName(failedModel);
           const category = reportFailure(
@@ -1196,9 +1386,7 @@ export function createChatRouter(options = {}) {
       const result = stream({
         model: retryingModel,
         system: CHAT_SYSTEM_PROMPT,
-        messages: await convertToModelMessages(validatedMessages.data, {
-          tools: agentTools
-        }),
+        messages: modelMessages,
         tools: agentTools,
         providerOptions: {
           google: {
@@ -1331,6 +1519,7 @@ export function createChatRouter(options = {}) {
         mcpConnectionMs,
         firstModelTokenMs,
         toolCallCount,
+        approximateInputTokens,
         outcome: clientDisconnected
           ? 'disconnected'
           : timeout.didTimeout()
@@ -1353,7 +1542,7 @@ export function createChatRouter(options = {}) {
           : timeout.didTimeout()
             ? 504
             : 502,
-        getModelName(retryingModel || model)
+        getModelName(retryingModel || requestPrimaryModel)
       );
       if (
         clientDisconnected ||
