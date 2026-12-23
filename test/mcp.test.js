@@ -39,6 +39,15 @@ function cartResult(userId, items = []) {
   };
 }
 
+function containsTypeArray(schema) {
+  if (Array.isArray(schema)) return schema.some(containsTypeArray);
+  if (!schema || typeof schema !== 'object') return false;
+  return Object.entries(schema).some(
+    ([key, value]) =>
+      (key === 'type' && Array.isArray(value)) || containsTypeArray(value)
+  );
+}
+
 function createOrderServices() {
   const carts = new Map();
   const confirmations = new Map();
@@ -58,7 +67,8 @@ function createOrderServices() {
       const confirmationId = `confirm-${userId}`;
       confirmations.set(confirmationId, {
         userId,
-        expiresAt: new Date(now.getTime() + 60_000)
+        expiresAt: new Date(now.getTime() + 60_000),
+        usedAt: null
       });
       return {
         confirmationId,
@@ -69,15 +79,25 @@ function createOrderServices() {
       };
     },
     placeOrderService: async (userId, confirmationId) => {
-      const confirmation = confirmations.get(confirmationId);
       if (
-        !confirmation ||
-        confirmation.userId !== userId ||
-        confirmation.expiresAt <= now
+        confirmationId === undefined ||
+        confirmationId === null ||
+        String(confirmationId).trim() === ''
       ) {
-        throw new Error('Confirmation is invalid or expired');
+        throw new Error('Confirmation ID is required');
       }
-      confirmations.delete(confirmationId);
+      const confirmation = confirmations.get(confirmationId);
+      if (!confirmation) throw new Error('Confirmation ID is unknown');
+      if (confirmation.userId !== userId) {
+        throw new Error('Confirmation ID belongs to another user');
+      }
+      if (confirmation.usedAt !== null) {
+        throw new Error('Confirmation ID has already been used');
+      }
+      if (confirmation.expiresAt <= now) {
+        throw new Error('Confirmation ID has expired');
+      }
+      confirmation.usedAt = new Date(now);
       const items = carts.get(userId) || [];
       const order = {
         orderId: `order-${userId}`,
@@ -118,7 +138,9 @@ function createOrderServices() {
       record.order.status = 'CANCELLED';
       record.order.cancelledAt = now.toISOString();
       return record.order;
-    }
+    },
+    carts,
+    confirmations
   };
 }
 
@@ -205,6 +227,23 @@ test('MCP client lists the eight contract tools and completes an isolated order'
     ]
   );
   assert.ok(tools.tools.every((tool) => tool.inputSchema && tool.outputSchema));
+  assert.ok(
+    tools.tools.every(
+      (tool) =>
+        !containsTypeArray(tool.inputSchema) &&
+        !containsTypeArray(tool.outputSchema)
+    ),
+    'tool schemas must not contain array-valued type declarations'
+  );
+  const cartSchema = tools.tools.find((tool) => tool.name === 'view_cart').outputSchema;
+  assert.deepEqual(
+    cartSchema.properties.restaurant.anyOf.map(({ type }) => type).sort(),
+    ['null', 'object']
+  );
+  assert.deepEqual(
+    cartSchema.properties.maxTotal.anyOf.map(({ type }) => type).sort(),
+    ['null', 'number']
+  );
 
   const spoofedIdentity = await client.callTool({
     name: 'view_cart',
@@ -217,7 +256,7 @@ test('MCP client lists the eight contract tools and completes an isolated order'
     arguments: { confirmation_id: 'unknown-confirmation' }
   });
   assert.equal(invalidConfirmation.isError, true);
-  assert.match(invalidConfirmation.content[0].text, /invalid or expired/i);
+  assert.match(invalidConfirmation.content[0].text, /Confirmation ID is unknown/);
 
   const added = await client.callTool({
     name: 'add_to_cart',
@@ -257,6 +296,63 @@ test('MCP client lists the eight contract tools and completes an isolated order'
   });
   assert.equal(otherUserOrder.isError, true);
   assert.match(otherUserOrder.content[0].text, /order not found/i);
+});
+
+test('place_order returns distinct confirmation errors before checking an empty cart', async (t) => {
+  const serviceOptions = createOrderServices();
+  const fixture = await createFixture({ serverOptions: serviceOptions });
+  t.after(() => fixture.close());
+  const client = await fixture.createClient('token-one');
+  t.after(() => client.close());
+
+  const callPlaceOrder = (confirmationId) =>
+    client.callTool({
+      name: 'place_order',
+      arguments:
+        confirmationId === undefined
+          ? {}
+          : { confirmation_id: confirmationId }
+    });
+
+  const missing = await callPlaceOrder();
+  assert.equal(missing.isError, true);
+  assert.match(missing.content[0].text, /Confirmation ID is required/);
+
+  const blank = await callPlaceOrder('');
+  assert.equal(blank.isError, true);
+  assert.match(blank.content[0].text, /Confirmation ID is required/);
+
+  const fakeId = await callPlaceOrder('fake-confirmation');
+  assert.equal(fakeId.isError, true);
+  assert.match(fakeId.content[0].text, /Confirmation ID is unknown/);
+  assert.doesNotMatch(fakeId.content[0].text, /Cart is empty/);
+
+  serviceOptions.confirmations.set('other-user-confirmation', {
+    userId: 'U002',
+    expiresAt: new Date(now.getTime() + 60_000),
+    usedAt: null
+  });
+  const otherUser = await callPlaceOrder('other-user-confirmation');
+  assert.equal(otherUser.isError, true);
+  assert.match(otherUser.content[0].text, /belongs to another user/);
+
+  serviceOptions.confirmations.set('expired-confirmation', {
+    userId: 'U001',
+    expiresAt: new Date(now.getTime()),
+    usedAt: null
+  });
+  const expired = await callPlaceOrder('expired-confirmation');
+  assert.equal(expired.isError, true);
+  assert.match(expired.content[0].text, /has expired/);
+
+  serviceOptions.confirmations.set('used-confirmation', {
+    userId: 'U001',
+    expiresAt: new Date(now.getTime() + 60_000),
+    usedAt: new Date(now)
+  });
+  const used = await callPlaceOrder('used-confirmation');
+  assert.equal(used.isError, true);
+  assert.match(used.content[0].text, /has already been used/);
 });
 
 test('MCP client cannot initialize without a bearer token', async (t) => {

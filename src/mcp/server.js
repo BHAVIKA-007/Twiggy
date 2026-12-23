@@ -73,12 +73,15 @@ const cartOutputSchema = z
   .object({
     userId: z.string(),
     restaurant: z
-      .object({
-        id: z.string(),
-        name: z.string(),
-        status: z.enum(['open', 'closed'])
-      })
-      .nullable(),
+      .union([
+        z
+          .object({
+            id: z.string(),
+            name: z.string(),
+            status: z.enum(['open', 'closed'])
+          }),
+        z.literal(null)
+      ]),
     items: z.array(
       z
         .object({
@@ -91,7 +94,7 @@ const cartOutputSchema = z
         .strict()
     ),
     excludeAllergens: z.array(z.string()),
-    maxTotal: z.number().nullable(),
+    maxTotal: z.union([z.number(), z.literal(null)]),
     conflicts: z.array(
       z
         .object({
@@ -363,7 +366,7 @@ export function createTwiggyMcpServer({
       description: 'Place an order using a valid, unexpired preview confirmation ID.',
       inputSchema: z
         .object({
-          confirmation_id: z.string().min(1),
+          confirmation_id: z.string().optional(),
           confirm_high_value: z.boolean().optional()
         })
         .strict(),

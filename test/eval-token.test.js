@@ -172,6 +172,8 @@ function createEvalOrderServices(UserModel) {
       state.confirmations.set(saved.confirmationId, saved);
       return clone(saved);
     },
+    findOne: ({ confirmationId }) =>
+      query(() => clone(state.confirmations.get(confirmationId) || null)),
     findOneAndUpdate: (filter, update) =>
       query(() => {
         const current = state.confirmations.get(filter.confirmationId);

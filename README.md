@@ -23,10 +23,10 @@ The shared bearer middleware validates the token hash and expiry for authenticat
 - `search_restaurants`: defaults to the user's city, filters restaurants and dishes by the user's diet and allergens, hides closed restaurants, and returns at most 10 restaurants with 3 dishes each. Optional filters are cuisine, vegetarian-only, maximum dish price, minimum restaurant rating, maximum ETA, and minimum spice level.
 - `get_menu`: returns only dishes permitted by the user's diet and allergens.
 - `add_to_cart` and `view_cart`: update and inspect the authenticated user's cart. Add accepts `quantity`, `mode`, `exclude_allergens`, and `max_total`.
-- `preview_order` and `place_order`: preview returns a short-lived confirmation ID; place requires that valid confirmation and accepts optional `confirm_high_value`.
+- `preview_order` and `place_order`: preview returns a short-lived confirmation ID; place accepts optional `confirmation_id` input so an omission returns a tool error, but succeeds only with a valid confirmation belonging to the caller. Missing, unknown, other-user, expired, and already-used IDs have distinct errors, checked before the cart; changes to the previewed order are rejected separately. Place also accepts optional `confirm_high_value`.
 - `track_order` and `cancel_order`: access only orders owned by the authenticated user.
 
-Tool outputs omit restaurant descriptions. Business failures are returned as MCP tool errors.
+Tool outputs omit restaurant descriptions. Business failures are returned as MCP tool errors. All eight tools' input and output JSON Schemas avoid array-valued `type` declarations; nullable output fields use `anyOf` with single-type branches.
 
 ### Test a deployed MCP endpoint
 
@@ -229,7 +229,7 @@ Dish prices are always read from the database when calculating cart totals; only
 
 `src/services/order.js` exports `previewOrder(userId)` and `placeOrder(userId, confirmationId, options)` for internal use; there are no order HTTP routes yet. Preview rechecks current dish policy, saved exclusions, restaurant status, database prices, and the effective cart limit. It returns a random confirmation ID, total, ETA, destination, and an expiry five minutes after preview.
 
-The confirmation is bound to the user and a fingerprint of their profile, cart contents, current prices, restaurant, and ETA inputs. Placement rechecks the same rules and atomically claims the unused, unexpired confirmation in MongoDB. Changed carts or prices invalidate it. Totals above ₹2000 require `confirmHighValue: true`; exactly ₹2000 does not. A successful order is created with status `PLACED`, then cart items, restaurant ID, and `maxTotal` are cleared. Saved allergen exclusions remain. If two different previews race on the same cart, only one cart compare-and-set can succeed; the provisional order from a losing placement is deleted.
+The confirmation is bound to the user and a fingerprint of their profile, cart contents, current prices, restaurant, and ETA inputs. Placement checks that the ID exists, belongs to the caller, is unused, and has not expired before reading the cart, then rechecks the same order rules and atomically claims the confirmation in MongoDB. Those five confirmation failures have distinct tool errors; changed cart or order details also have a separate error. The `confirmation_id` argument is optional in the input schema only so omission can return the explicit missing-ID tool error; a valid ID is still mandatory for success. Totals above ₹2000 require `confirmHighValue: true`; exactly ₹2000 does not. A successful order is created with status `PLACED`, then cart items, restaurant ID, and `maxTotal` are cleared. Saved allergen exclusions remain. If two different previews race on the same cart, only one cart compare-and-set can succeed; the provisional order from a losing placement is deleted.
 
 Order destination uses the city-average coordinates of all restaurants in the user's profile city, matching search's no-coordinate fallback; the profile address is not geocoded. Each dish ETA uses the shared search formula (prep time plus rounded Haversine travel time at 20 km/h). Order ETA is the maximum item ETA, since the order is ready when its slowest item is ready.
 

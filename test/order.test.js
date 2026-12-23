@@ -202,6 +202,8 @@ function createFixture({
       state.confirmations.set(saved.confirmationId, saved);
       return clone(saved);
     },
+    findOne: ({ confirmationId }) =>
+      query(() => clone(state.confirmations.get(confirmationId) || null)),
     findOneAndUpdate: (filter, update) =>
       query(() => {
         const confirmation = state.confirmations.get(filter.confirmationId);
@@ -320,12 +322,22 @@ test('preview returns a five-minute confirmation, total, and shared city-average
   assert.equal(fixture.state.orders.length, 0);
 });
 
-test('placeOrder refuses a missing confirmation', async () => {
-  const fixture = createFixture();
+test('placeOrder returns a distinct error for a missing confirmation before reading an empty cart', async () => {
+  const fixture = createFixture({ cartItems: [] });
 
   await assert.rejects(
-    fixture.placeOrder('U001', 'missing-confirmation'),
-    /invalid, expired, used, or no longer matches/
+    fixture.placeOrder('U001'),
+    /Confirmation ID is required/
+  );
+  assert.equal(fixture.state.orders.length, 0);
+});
+
+test('placeOrder rejects an unknown confirmation before reading an empty cart', async () => {
+  const fixture = createFixture({ cartItems: [] });
+
+  await assert.rejects(
+    fixture.placeOrder('U001', 'fake-confirmation'),
+    /Confirmation ID is unknown/
   );
   assert.equal(fixture.state.orders.length, 0);
 });
@@ -337,7 +349,7 @@ test('placeOrder refuses an expired confirmation', async () => {
 
   await assert.rejects(
     fixture.placeOrder('U001', preview.confirmationId),
-    /invalid, expired, used, or no longer matches/
+    /Confirmation ID has expired/
   );
   assert.equal(fixture.state.orders.length, 0);
 });
@@ -348,7 +360,7 @@ test('confirmation is tied to its user', async () => {
 
   await assert.rejects(
     fixture.placeOrder('U002', preview.confirmationId),
-    /invalid, expired, used, or no longer matches/
+    /Confirmation ID belongs to another user/
   );
   assert.equal(fixture.state.orders.length, 0);
 });
@@ -359,7 +371,7 @@ test('changed cart contents and prices invalidate a confirmation', async () => {
   changedCart.state.carts.get('U001').items[0].dishId = 'D0002';
   await assert.rejects(
     changedCart.placeOrder('U001', cartPreview.confirmationId),
-    /invalid, expired, used, or no longer matches/
+    /Confirmation does not match the current order details/
   );
 
   const changedPrice = createFixture();
@@ -367,7 +379,7 @@ test('changed cart contents and prices invalidate a confirmation', async () => {
   changedPrice.state.dishes.get('D0001').price = 310;
   await assert.rejects(
     changedPrice.placeOrder('U001', pricePreview.confirmationId),
-    /invalid, expired, used, or no longer matches/
+    /Confirmation does not match the current order details/
   );
 });
 
@@ -505,7 +517,7 @@ test('successful placement consumes its confirmation and clears cart items and m
   fixture.state.carts.get('U001').restaurantId = 'R001';
   await assert.rejects(
     fixture.placeOrder('U001', preview.confirmationId),
-    /invalid, expired, used, or no longer matches/
+    /Confirmation ID has already been used/
   );
 });
 

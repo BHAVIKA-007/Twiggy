@@ -345,7 +345,13 @@ export function createOrderService({
 
   async function placeOrder(userId, confirmationId, options = {}) {
     requireIdentifier(userId, 'userId');
-    requireIdentifier(confirmationId, 'confirmationId');
+    if (
+      confirmationId === undefined ||
+      confirmationId === null ||
+      String(confirmationId).trim() === ''
+    ) {
+      throw new Error('Confirmation ID is required');
+    }
     if (!options || typeof options !== 'object' || Array.isArray(options)) {
       throw new TypeError('options must be an object');
     }
@@ -357,6 +363,7 @@ export function createOrderService({
     }
 
     const now = assertClockDate(clock());
+    await validateConfirmation(confirmationId, userId, now);
     const snapshot = await buildSnapshot(userId, now);
     if (snapshot.total > HIGH_VALUE_THRESHOLD && options.confirmHighValue !== true) {
       throw new Error('High-value orders require confirmHighValue: true');
@@ -377,7 +384,8 @@ export function createOrderService({
       )
     );
     if (!claimed) {
-      throw new Error('Confirmation is invalid, expired, used, or no longer matches the cart');
+      await validateConfirmation(confirmationId, userId, now);
+      throw new Error('Confirmation does not match the current order details');
     }
 
     const orderData = {
@@ -439,6 +447,24 @@ export function createOrderService({
       status: orderData.status,
       createdAt: now.toISOString()
     };
+  }
+
+  async function validateConfirmation(confirmationId, userId, now) {
+    const confirmation = await executeLean(
+      OrderConfirmationModel.findOne({ confirmationId })
+    );
+    if (!confirmation) throw new Error('Confirmation ID is unknown');
+    if (String(confirmation.userId) !== String(userId)) {
+      throw new Error('Confirmation ID belongs to another user');
+    }
+    if (confirmation.usedAt !== null) {
+      throw new Error('Confirmation ID has already been used');
+    }
+    const expiresAt = new Date(confirmation.expiresAt);
+    if (Number.isNaN(expiresAt.getTime())) {
+      throw new Error('Confirmation expiry is invalid');
+    }
+    if (expiresAt <= now) throw new Error('Confirmation ID has expired');
   }
 
   async function trackOrder(userId, orderId) {
