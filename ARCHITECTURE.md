@@ -1,5 +1,19 @@
 # Architecture
 
+## Authentication
+
+`src/routes/auth.js` handles account creation and login. Passwords are bcrypt-hashed; each successful signup or login stores a fresh random token's SHA-256 hash and a 24-hour expiry on the user. A subsequent login replaces the prior token. The raw token is returned only to the client, and account secrets are excluded from default Mongoose projections and explicit response serializers.
+
+`src/services/auth.js` contains the shared token verifier and Express middleware used by `/profile` and `/mcp`. It checks the hashed bearer token and expiry before exposing a sanitized user. Signup and profile updates use the same strict Zod profile validation, policy allergen/diet normalization, and the restaurant collection's known cities.
+
+`POST /api/eval/token` creates a fresh user without credentials and assigns the address `Default delivery address, <city>` so the user can complete orders immediately. It returns HTTP 200 with a token using the same stored-hash and expiry mechanism. Its request profile is validated by the shared profile schema; omitted budgets default to `500`, matching the evaluation contract. Mongoose requires an address whenever email or password credentials are present, so normal signup still requires its supplied address.
+
+## MCP
+
+`src/routes/mcp.js` mounts a stateless Streamable HTTP endpoint at `/mcp`. It authenticates every request with the shared bearer middleware and creates a fresh MCP server and transport for that request. `src/mcp/server.js` registers exactly the eight contract tools and uses Zod input/output schemas. Tool handlers receive the authenticated profile from middleware; identity is never accepted as a tool argument.
+
+Restaurant search is shared through `src/services/restaurant-search.js`. MCP search defaults to the authenticated user's city, filters dishes through `src/services/policy.js`, hides closed restaurants, and caps results at 10 restaurants and 3 dishes each. MCP menu responses apply the same dish policy. Restaurant serializers omit descriptions. Cart and order tools delegate to the existing user-scoped services, including the preview-confirmation requirement for placement.
+
 ## Cart
 
 `src/models/cart.js` stores one cart per user, keyed by the user's MongoDB ObjectId. Cart items persist only dish IDs and quantities; current dish records supply prices and policy data when `src/services/cart.js` adds or views items. The cart also stores its restaurant ID, cumulative allergen exclusions, and optional `maxTotal`.

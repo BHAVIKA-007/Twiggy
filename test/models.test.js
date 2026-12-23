@@ -70,7 +70,23 @@ test('user model defines and validates the user policy fields', async () => {
     .filter((field) => field !== '_id' && field !== '__v')
     .sort();
 
-  assert.deepEqual(fields, ['address', 'allergens', 'budget', 'city', 'diet']);
+  assert.deepEqual(fields, [
+    'address',
+    'allergens',
+    'budget',
+    'city',
+    'diet',
+    'email',
+    'passwordHash',
+    'tokenExpiresAt',
+    'tokenHash'
+  ]);
+  assert.equal(User.schema.path('email').instance, 'String');
+  assert.equal(User.schema.path('email').options.unique, true);
+  assert.equal(User.schema.path('email').options.sparse, true);
+  assert.equal(User.schema.path('passwordHash').options.select, false);
+  assert.equal(User.schema.path('tokenHash').options.select, false);
+  assert.equal(User.schema.path('tokenExpiresAt').instance, 'Date');
   assert.equal(User.schema.path('diet').instance, 'String');
   assert.deepEqual(User.schema.path('diet').enumValues, [
     'veg',
@@ -96,6 +112,23 @@ test('user model defines and validates the user policy fields', async () => {
       budget: 500,
       city: 'Bengaluru',
       address: '12 Example Road'
+    }).validate()
+  );
+
+  await new User({
+    diet: 'veg',
+    allergens: [],
+    budget: 500,
+    city: 'Bengaluru'
+  }).validate();
+  await assert.rejects(
+    new User({
+      email: 'signup@example.com',
+      passwordHash: 'hashed-password',
+      diet: 'veg',
+      allergens: [],
+      budget: 500,
+      city: 'Bengaluru'
     }).validate()
   );
 });

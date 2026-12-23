@@ -2,6 +2,191 @@
 
 Twiggy Genie is an Express API backed by MongoDB and seeded from `data/twiggy_genie_v1`.
 
+## Authentication and profile
+
+`POST /auth/signup` accepts `email`, `password`, and the complete profile (`address`, `diet`, `allergens`, `city`, and `budget`). It returns a random bearer `token`. `POST /auth/login` accepts `email` and `password` and returns a new token. Email matching is case-insensitive. Logging in replaces the user's previous token.
+
+Passwords are stored as bcrypt hashes. Tokens expire after 24 hours; only their SHA-256 hashes and expiry times are stored. Send the raw token in `Authorization: Bearer <token>`.
+
+`GET /profile` returns the authenticated user's profile. `PUT /profile` replaces the complete profile and accepts the same five profile fields as signup. Diet must be `veg`, `jain`, `eggetarian`, or `nonveg`; allergens are normalized using the supported policy allergens, and city must exist in the restaurant dataset. Unknown fields, invalid diets/allergens/cities, and negative budgets are rejected. Passwords, tokens, and their hashes are never included in responses.
+
+The shared bearer middleware validates the token hash and expiry for authenticated REST and MCP requests.
+
+### Evaluation tokens
+
+`POST /api/eval/token` accepts `diet`, `allergens`, and `city`, with optional `budget`. Each call creates a new credential-less user with the generated address `Default delivery address, <city>` and returns HTTP 200 with only a random bearer token. This default lets evaluation users complete orders without a profile update; signup users still provide their own address. If `budget` is omitted, it defaults to `500`. The profile fields use the same diet, allergen, and dataset-city validation as signup.
+
+## MCP tools
+
+`POST /mcp` serves a stateless Streamable HTTP MCP endpoint. Every request requires `Authorization: Bearer <token>`; the authenticated user's profile determines tool identity and policy. The server registers exactly these tools:
+
+- `search_restaurants`: defaults to the user's city, filters restaurants and dishes by the user's diet and allergens, hides closed restaurants, and returns at most 10 restaurants with 3 dishes each. Optional filters are cuisine, vegetarian-only, maximum dish price, minimum restaurant rating, maximum ETA, and minimum spice level.
+- `get_menu`: returns only dishes permitted by the user's diet and allergens.
+- `add_to_cart` and `view_cart`: update and inspect the authenticated user's cart. Add accepts `quantity`, `mode`, `exclude_allergens`, and `max_total`.
+- `preview_order` and `place_order`: preview returns a short-lived confirmation ID; place requires that valid confirmation and accepts optional `confirm_high_value`.
+- `track_order` and `cancel_order`: access only orders owned by the authenticated user.
+
+Tool outputs omit restaurant descriptions. Business failures are returned as MCP tool errors.
+
+### Test a deployed MCP endpoint
+
+An evaluation token is useful for testing without signup or a password. Each `POST /api/eval/token` creates a fresh user with a default delivery address and returns only a random token; tokens expire after 24 hours. No profile update is needed before ordering. The example below keeps the token in a PowerShell variable and does not print it. Replace only the service hostname:
+
+```powershell
+$serviceUrl = 'https://<your-service>.onrender.com'
+$city = 'Bengaluru'
+
+# Check that this city currently has an open restaurant before creating the user.
+$restaurants = Invoke-RestMethod -Method Get -Uri "$serviceUrl/restaurants?city=$city"
+$openRestaurants = @($restaurants | Where-Object { $_.status -eq 'open' })
+if ($openRestaurants.Count -eq 0) {
+    throw "No open restaurants in $city right now. Choose another dataset city and retry."
+}
+
+$evalBody = @{
+    diet = 'nonveg'
+    allergens = @()
+    city = $city
+    budget = 5000
+} | ConvertTo-Json -Compress
+$evalResponse = Invoke-RestMethod -Method Post `
+    -Uri "$serviceUrl/api/eval/token" `
+    -ContentType 'application/json' `
+    -Body $evalBody
+$token = $evalResponse.token
+if ([string]::IsNullOrWhiteSpace($token)) {
+    throw 'The evaluation endpoint did not return a token.'
+}
+Write-Host 'Evaluation token acquired; it was not displayed.'
+
+$mcpUrl = "$serviceUrl/mcp"
+```
+
+#### MCP Inspector
+
+The Inspector requires Node.js 22.23.4 or newer. This launches the Inspector web UI with an ad-hoc Streamable HTTP server entry; the authorization header is not written into the Inspector catalog:
+
+```powershell
+npx --yes @modelcontextprotocol/inspector `
+    --server-url $mcpUrl `
+    --transport http `
+    --header "Authorization: Bearer $token"
+```
+
+Open the one-time URL printed by the Inspector (do not share it), connect to the listed server if it is not already connected, and select the **Tools** view. `search_restaurants` omits closed restaurants, so choose one of its returned IDs and a dish from that restaurant's menu.
+
+#### PowerShell tool-call sequence through the Inspector CLI
+
+This helper calls the Inspector CLI with the same bearer token and parses its JSON response. The token stays in the current PowerShell session; do not paste or print it.
+
+```powershell
+function Invoke-TwiggyInspector {
+    param(
+        [Parameter(Mandatory = $true)][string]$Method,
+        [string]$ToolName,
+        [string]$ArgumentsJson = '{}'
+    )
+
+    $cliArgs = @(
+        '--yes', '@modelcontextprotocol/inspector',
+        '--cli', $mcpUrl,
+        '--transport', 'http',
+        '--header', "Authorization: Bearer $token",
+        '--method', $Method
+    )
+    if ($ToolName) {
+        $cliArgs += @('--tool-name', $ToolName, '--tool-args-json', $ArgumentsJson)
+    }
+    $cliArgs += @('--format', 'json')
+
+    $lines = & npx @cliArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "MCP Inspector failed for $Method $ToolName."
+    }
+    $json = $lines -join [Environment]::NewLine
+    return $json | ConvertFrom-Json
+}
+
+# List the registered tools.
+$toolList = Invoke-TwiggyInspector -Method 'tools/list'
+$toolList.result.tools | Select-Object -ExpandProperty name
+
+# Search, then choose an open result and one of its allowed menu dishes.
+$search = Invoke-TwiggyInspector -Method 'tools/call' `
+    -ToolName 'search_restaurants' -ArgumentsJson '{}'
+$restaurant = $search.result.structuredContent.restaurants | Select-Object -First 1
+if (-not $restaurant) { throw 'Search returned no open restaurants.' }
+
+$menuArgs = @{ restaurant_id = $restaurant.id } | ConvertTo-Json -Compress
+$menu = Invoke-TwiggyInspector -Method 'tools/call' `
+    -ToolName 'get_menu' -ArgumentsJson $menuArgs
+$dish = $menu.result.structuredContent.dishes |
+    Where-Object { $_.price -le 5000 } |
+    Select-Object -First 1
+if (-not $dish) { throw 'The selected restaurant has no menu item within budget.' }
+
+# Add and verify the cart.
+$addArgs = @{ dish_id = $dish.id; quantity = 1 } | ConvertTo-Json -Compress
+$added = Invoke-TwiggyInspector -Method 'tools/call' `
+    -ToolName 'add_to_cart' -ArgumentsJson $addArgs
+if (-not ($added.result.structuredContent.items |
+    Where-Object { $_.dishId -eq $dish.id })) {
+    throw 'The add_to_cart result did not contain the selected dish.'
+}
+$cart = Invoke-TwiggyInspector -Method 'tools/call' `
+    -ToolName 'view_cart' -ArgumentsJson '{}'
+$cart.result.structuredContent
+
+# Preview, place with explicit high-value confirmation, and verify ownership/status.
+$preview = Invoke-TwiggyInspector -Method 'tools/call' `
+    -ToolName 'preview_order' -ArgumentsJson '{}'
+$confirmationId = $preview.result.structuredContent.confirmationId
+$placeArgs = @{
+    confirmation_id = $confirmationId
+    confirm_high_value = $true
+} | ConvertTo-Json -Compress
+$placed = Invoke-TwiggyInspector -Method 'tools/call' `
+    -ToolName 'place_order' -ArgumentsJson $placeArgs
+$orderId = $placed.result.structuredContent.orderId
+
+$trackArgs = @{ order_id = $orderId } | ConvertTo-Json -Compress
+$tracked = Invoke-TwiggyInspector -Method 'tools/call' `
+    -ToolName 'track_order' -ArgumentsJson $trackArgs
+$tracked.result.structuredContent.status
+$cancelled = Invoke-TwiggyInspector -Method 'tools/call' `
+    -ToolName 'cancel_order' -ArgumentsJson $trackArgs
+$cancelled.result.structuredContent.status
+```
+
+Use the MCP Inspector output to confirm each call succeeded. Cancellation is allowed only while an order is still `PLACED` or `ACCEPTED`, so run the sequence promptly. Evaluation users and their cancelled test orders remain in MongoDB after the token expires; remove only the test user's records after testing.
+
+#### Cursor
+
+Set the token as a process-scoped environment variable in the same PowerShell session before launching Cursor. The configuration uses environment interpolation, so the token itself does not go in `mcp.json`:
+
+```powershell
+$env:TWIGGY_MCP_TOKEN = $token
+```
+
+Add this server to the workspace `.cursor/mcp.json` or the user-level `%USERPROFILE%\.cursor\mcp.json` (merge it into an existing `mcpServers` object):
+
+```json
+{
+  "mcpServers": {
+    "twiggy-genie": {
+      "url": "https://<your-service>.onrender.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${env:TWIGGY_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+Fully quit Cursor, then launch it from the PowerShell session that has `TWIGGY_MCP_TOKEN` set (for example, `cursor .`). Enable **twiggy-genie** in Cursor's MCP settings and confirm the tools appear. The environment variable is process-scoped; remove it from the shell with `Remove-Item Env:TWIGGY_MCP_TOKEN` after testing and restart Cursor to discard its inherited copy.
+
+References: [Cursor MCP configuration](https://cursor.com/docs/context/mcp) and [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector).
+
 ## Restaurant search
 
 `GET /restaurants` requires `city` and accepts these optional query parameters:

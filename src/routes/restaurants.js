@@ -3,25 +3,13 @@ import { z } from 'zod';
 import Dish from '../models/dish.js';
 import Restaurant from '../models/restaurant.js';
 import {
-  averageCityCoordinates,
-  estimateEtaMinutes
-} from '../services/delivery-eta.js';
+  CITIES,
+  CUISINES,
+  createRestaurantSearchService,
+  toDishResponse,
+  toRestaurantResponse
+} from '../services/restaurant-search.js';
 import { getRestaurantStatus } from '../services/restaurant-status.js';
-
-const DEFAULT_DESTINATION_STRATEGY = 'city-average';
-const VEGETARIAN_DISH_TYPE = 'veg';
-
-const CITIES = ['Bengaluru', 'Mumbai', 'Delhi', 'Hyderabad', 'Chennai', 'Pune'];
-const CUISINES = [
-  'Biryani',
-  'Chinese',
-  'Desserts',
-  'Healthy',
-  'North Indian',
-  'Seafood',
-  'South Indian',
-  'Street Food'
-];
 
 function numberQuery(schema) {
   return z.preprocess(
@@ -58,44 +46,15 @@ const querySchema = z
 
 const restaurantIdSchema = z.string().regex(/^R\d{3}$/);
 
-function toRestaurantResponse(restaurant, status) {
-  return {
-    id: restaurant.id,
-    name: restaurant.name,
-    city: restaurant.city,
-    cuisine: restaurant.cuisine,
-    lat: restaurant.lat,
-    lng: restaurant.lng,
-    rating: restaurant.rating,
-    open_hours: restaurant.open_hours,
-    is_open: restaurant.is_open,
-    price_band: restaurant.price_band,
-    status
-  };
-}
-
-function toDishResponse(dish, etaMinutes) {
-  const result = {
-    id: dish.id,
-    restaurant_id: dish.restaurant_id,
-    name: dish.name,
-    veg_type: dish.veg_type,
-    jain_friendly: dish.jain_friendly,
-    spice_level: dish.spice_level,
-    allergens: dish.allergens,
-    price: dish.price,
-    prep_minutes: dish.prep_minutes,
-    rating: dish.rating
-  };
-
-  if (etaMinutes !== undefined) result.eta_minutes = etaMinutes;
-  return result;
-}
-
 export function createRestaurantsRouter({
   RestaurantModel = Restaurant,
   DishModel = Dish,
-  clock = () => new Date()
+  clock = () => new Date(),
+  searchService = createRestaurantSearchService({
+    RestaurantModel,
+    DishModel,
+    clock
+  })
 } = {}) {
   const router = Router();
 
@@ -144,64 +103,7 @@ export function createRestaurantsRouter({
     }
 
     try {
-      const query = parsedQuery.data;
-      const cityRestaurants = await RestaurantModel.find({ city: query.city }).lean();
-      if (cityRestaurants.length === 0) return response.status(200).json([]);
-      cityRestaurants.sort((left, right) => left.id.localeCompare(right.id));
-
-      const destination =
-        query.lat === undefined &&
-        DEFAULT_DESTINATION_STRATEGY === 'city-average'
-          ? averageCityCoordinates(cityRestaurants)
-          : { lat: query.lat, lng: query.lng };
-
-      const matchingRestaurants = cityRestaurants
-        .filter(
-          (restaurant) =>
-            (query.cuisine === undefined || restaurant.cuisine === query.cuisine) &&
-            (query.minRating === undefined || restaurant.rating >= query.minRating)
-        )
-        .sort((left, right) => left.id.localeCompare(right.id));
-
-      if (matchingRestaurants.length === 0) return response.status(200).json([]);
-
-      const restaurantIds = matchingRestaurants.map((restaurant) => restaurant.id);
-      const restaurantsById = new Map(
-        matchingRestaurants.map((restaurant) => [restaurant.id, restaurant])
-      );
-      const dishes = await DishModel.find({
-        restaurant_id: { $in: restaurantIds }
-      }).lean();
-      const dishesByRestaurant = new Map();
-
-      for (const dish of dishes) {
-        const restaurant = restaurantsById.get(dish.restaurant_id);
-        if (!restaurant) continue;
-        if (query.veg === true && dish.veg_type !== VEGETARIAN_DISH_TYPE) continue;
-        if (query.maxPrice !== undefined && dish.price > query.maxPrice) continue;
-
-        const etaMinutes = estimateEtaMinutes(restaurant, dish, destination);
-        if (query.maxEta !== undefined && etaMinutes > query.maxEta) continue;
-
-        const restaurantDishes = dishesByRestaurant.get(dish.restaurant_id) || [];
-        restaurantDishes.push(toDishResponse(dish, etaMinutes));
-        dishesByRestaurant.set(dish.restaurant_id, restaurantDishes);
-      }
-
-      const results = matchingRestaurants
-        .filter((restaurant) => dishesByRestaurant.has(restaurant.id))
-        .map((restaurant) => {
-          const status = getRestaurantStatus(restaurant, clock);
-          const restaurantDishes = dishesByRestaurant
-            .get(restaurant.id)
-            .sort((left, right) => left.id.localeCompare(right.id));
-
-          return {
-            ...toRestaurantResponse(restaurant, status),
-            dishes: restaurantDishes
-          };
-        });
-
+      const results = await searchService.searchRestaurants(parsedQuery.data);
       return response.status(200).json(results);
     } catch (error) {
       return next(error);
