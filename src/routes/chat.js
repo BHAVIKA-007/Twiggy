@@ -12,13 +12,16 @@ import {
 } from 'ai';
 import { Router } from 'express';
 import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import User from '../models/user.js';
 import { createAuthMiddleware } from '../services/auth.js';
 
 export const CHAT_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 export const MAX_AGENT_STEPS = 6;
-export const CHAT_TIMEOUT_MS = 60_000;
+export const CHAT_TIMEOUT_MS = 30_000;
+const PROVIDER_RETRY_DELAY_MS = 1_000;
 
 const TOOL_NAMES = [
   'add_to_cart',
@@ -36,10 +39,11 @@ const CHAT_FAILURE_MESSAGES = {
   gemini_key_invalid: 'Gemini API key was rejected',
   unknown_model: 'Gemini model is unavailable',
   rate_limit_or_quota: 'Gemini rate limit or quota was reached',
+  provider_unavailable: 'Gemini provider is temporarily unavailable',
   mcp_connection: 'MCP connection failed',
   tool_error: 'MCP tool execution failed',
   schema_rejected_by_gemini: 'Gemini rejected the tool schema',
-  chat_timeout: 'Chat exceeded its 60-second time limit',
+  chat_timeout: 'Chat exceeded its 30-second time limit',
   gemini_error: 'Gemini request failed'
 };
 
@@ -115,11 +119,24 @@ function classifyChatFailure(error, stage) {
   if (error instanceof ChatFailure) return error.category;
   if (stage === 'mcp_connection') return 'mcp_connection';
   const underlyingError = getUnderlyingError(error);
+  const { status, message } = getGoogleError(underlyingError);
+  const errorMessage =
+    typeof underlyingError?.message === 'string'
+      ? underlyingError.message
+      : '';
+  if (
+    getHttpStatus(underlyingError) === 503 ||
+    status === 'UNAVAILABLE' ||
+    status === 'SERVICE_UNAVAILABLE' ||
+    getErrorClass(underlyingError) === 'ServiceUnavailable' ||
+    /\bServiceUnavailable\b/i.test(`${message} ${errorMessage}`)
+  ) {
+    return 'provider_unavailable';
+  }
   if (InvalidToolInputError.isInstance(underlyingError)) return 'tool_error';
   if (NoSuchModelError.isInstance(underlyingError)) return 'unknown_model';
 
   if (APICallError.isInstance(underlyingError)) {
-    const { status, message } = getGoogleError(underlyingError);
     const statusCode = getHttpStatus(underlyingError);
 
     if (
@@ -154,7 +171,7 @@ function classifyChatFailure(error, stage) {
 function createChatFailureReporter(logger) {
   const reported = new WeakMap();
 
-  return (error, stage, responseStatus) => {
+  return (error, stage, responseStatus, modelName) => {
     const canTrack =
       error !== null &&
       (typeof error === 'object' || typeof error === 'function');
@@ -170,6 +187,7 @@ function createChatFailureReporter(logger) {
         : {}),
       httpStatus:
         getHttpStatus(underlyingError) ?? responseStatus ?? null,
+      ...(typeof modelName === 'string' ? { modelName } : {}),
       message: CHAT_FAILURE_MESSAGES[category]
     };
     logger.error('Chat failure:', JSON.stringify(details));
@@ -180,6 +198,75 @@ function createChatFailureReporter(logger) {
 
 function reportChatFailure({ error, stage, logger, responseStatus }) {
   return createChatFailureReporter(logger)(error, stage, responseStatus);
+}
+
+function getModelName(model) {
+  return typeof model?.modelId === 'string' ? model.modelId : 'unknown-model';
+}
+
+function isProviderUnavailable(error) {
+  return classifyChatFailure(error, 'gemini') === 'provider_unavailable';
+}
+
+function createProviderRetryingModel({
+  primaryModel,
+  fallbackModel,
+  abortSignal,
+  hasOutputStarted,
+  onProviderFailure,
+  onModelFallback,
+  waitBeforeRetry
+}) {
+  let activeModel = primaryModel;
+  let fallbackUsed = false;
+
+  const doStream = async (...args) => {
+    const attemptedModel = activeModel;
+    try {
+      return await attemptedModel.doStream(...args);
+    } catch (firstError) {
+      if (!isProviderUnavailable(firstError)) throw firstError;
+      onProviderFailure(firstError, attemptedModel, 1);
+    }
+
+    await waitBeforeRetry(PROVIDER_RETRY_DELAY_MS, abortSignal);
+    try {
+      return await attemptedModel.doStream(...args);
+    } catch (retryError) {
+      if (!isProviderUnavailable(retryError)) throw retryError;
+      onProviderFailure(retryError, attemptedModel, 2);
+
+      if (
+        attemptedModel === primaryModel &&
+        fallbackModel &&
+        !fallbackUsed &&
+        !hasOutputStarted() &&
+        getModelName(fallbackModel) !== getModelName(primaryModel)
+      ) {
+        fallbackUsed = true;
+        activeModel = fallbackModel;
+        onModelFallback(fallbackModel);
+        try {
+          return await fallbackModel.doStream(...args);
+        } catch (fallbackError) {
+          if (isProviderUnavailable(fallbackError)) {
+            onProviderFailure(fallbackError, fallbackModel, 1);
+          }
+          throw fallbackError;
+        }
+      }
+
+      throw retryError;
+    }
+  };
+
+  return new Proxy(primaryModel, {
+    get(target, property) {
+      if (property === 'doStream') return doStream;
+      const value = Reflect.get(activeModel, property, activeModel);
+      return typeof value === 'function' ? value.bind(activeModel) : value;
+    }
+  });
 }
 
 function sendChatFailure(response, category, developmentMode, statusCode) {
@@ -196,22 +283,29 @@ function createChatTimeout(timeoutMs) {
     'chat_timeout',
     new Error(CHAT_FAILURE_MESSAGES.chat_timeout)
   );
-  let rejectTimeout;
+  let rejectAbort;
+  let didTimeout = false;
   const promise = new Promise((_, reject) => {
-    rejectTimeout = reject;
+    rejectAbort = reject;
   });
   promise.catch(() => {});
+  const cancel = (reason) => {
+    if (controller.signal.aborted) return;
+    controller.abort(reason);
+    rejectAbort(reason);
+  };
   const timer = setTimeout(() => {
-    controller.abort(error);
-    rejectTimeout(error);
+    didTimeout = true;
+    cancel(error);
   }, timeoutMs);
 
   return {
     controller,
+    cancel,
     error,
     promise,
     timer,
-    didTimeout: () => controller.signal.aborted
+    didTimeout: () => didTimeout
   };
 }
 
@@ -228,10 +322,37 @@ function logChatTiming(logger, event, details) {
 }
 
 function writeStreamFailure(response, message) {
-  if (response.writableEnded) return;
+  if (response.destroyed || response.writableEnded) return;
   response.write(`data: ${JSON.stringify({ type: 'error', errorText: message })}\n\n`);
   response.write('data: [DONE]\n\n');
   response.end();
+}
+
+function createGuardedStreamResponse(response, shouldStop) {
+  let ended = false;
+  const canWrite = () =>
+    !shouldStop() &&
+    !ended &&
+    !response.destroyed &&
+    !response.writableEnded;
+
+  return new Proxy(response, {
+    get(target, property) {
+      if (property === 'write') {
+        return (...args) => (canWrite() ? target.write(...args) : false);
+      }
+      if (property === 'end') {
+        return (...args) => {
+          if (!canWrite()) return target;
+          ended = true;
+          return target.end(...args);
+        };
+      }
+
+      const value = Reflect.get(target, property, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    }
+  });
 }
 
 function wrapToolErrors(tools, onDuration) {
@@ -352,16 +473,45 @@ export function createChatRouter(options = {}) {
     stream = streamText,
     logger = console,
     timeoutMs = CHAT_TIMEOUT_MS,
+    fallbackModel: injectedFallbackModel,
+    waitBeforeRetry = (milliseconds, signal) =>
+      delay(milliseconds, undefined, { signal }),
     developmentMode = process.env.NODE_ENV === 'development'
   } = options;
   const hasInjectedModel = Object.hasOwn(options, 'model');
   const model = hasInjectedModel
     ? options.model
     : google(CHAT_MODEL);
+  const fallbackModelName =
+    process.env.GEMINI_FALLBACK_MODEL?.trim() || DEFAULT_FALLBACK_MODEL;
+  const fallbackModel =
+    injectedFallbackModel ??
+    (hasInjectedModel ? undefined : google(fallbackModelName));
   const router = Router();
   const authenticate = createAuthMiddleware({ UserModel, clock });
 
-  router.post('/', authenticate, async (request, response) => {
+  const handleChatRequest = async (request, response) => {
+    let timeout;
+    let clientDisconnected = false;
+    const abortForDisconnect = () => {
+      clientDisconnected = true;
+      timeout?.cancel(new Error('Chat client disconnected'));
+    };
+    request.once('close', () => {
+      if (!request.complete) abortForDisconnect();
+    });
+    response.once('close', () => {
+      if (!response.writableFinished) abortForDisconnect();
+    });
+    response.on('error', (error) => {
+      const details = {
+        errorClass: getErrorClass(error),
+        ...(typeof error?.code === 'string' ? { code: error.code } : {})
+      };
+      logger.error('Chat response error:', JSON.stringify(details));
+      abortForDisconnect();
+    });
+
     const requestStartedAt = performance.now();
     const body = requestSchema.safeParse(request.body);
     if (!body.success) {
@@ -415,7 +565,10 @@ export function createChatRouter(options = {}) {
         .json({ error: 'Order approval is not configured' });
     }
 
-    const timeout = createChatTimeout(timeoutMs);
+    timeout = createChatTimeout(timeoutMs);
+    if (clientDisconnected) {
+      timeout.cancel(new Error('Chat client disconnected'));
+    }
     const reportFailure = createChatFailureReporter(logger);
     const mcpStartedAt = performance.now();
     let mcpClient;
@@ -425,6 +578,8 @@ export function createChatRouter(options = {}) {
     let mcpConnectionLogged = false;
     let firstModelTokenMs;
     let toolCallCount = 0;
+    let outputStarted = false;
+    let retryingModel;
     try {
       mcpClient = await withChatTimeout(
         createMcpClient({
@@ -488,8 +643,35 @@ export function createChatRouter(options = {}) {
 
       stage = 'gemini';
       const modelStartedAt = performance.now();
+      retryingModel = createProviderRetryingModel({
+        primaryModel: model,
+        fallbackModel,
+        abortSignal: timeout.controller.signal,
+        hasOutputStarted: () => outputStarted,
+        waitBeforeRetry,
+        onProviderFailure: (error, failedModel, attempt) => {
+          const modelName = getModelName(failedModel);
+          const category = reportFailure(
+            error,
+            'gemini',
+            undefined,
+            modelName
+          );
+          logChatTiming(logger, 'provider_retry', {
+            category,
+            modelName,
+            attempt
+          });
+        },
+        onModelFallback: (selectedModel) => {
+          logChatTiming(logger, 'model_fallback', {
+            category: 'provider_unavailable',
+            modelName: getModelName(selectedModel)
+          });
+        }
+      });
       const result = stream({
-        model,
+        model: retryingModel,
         system: CHAT_SYSTEM_PROMPT,
         messages: await convertToModelMessages(validatedMessages.data, {
           tools: agentTools
@@ -498,7 +680,9 @@ export function createChatRouter(options = {}) {
         stopWhen: stepCountIs(MAX_AGENT_STEPS),
         experimental_toolApprovalSecret: toolApprovalSecret,
         abortSignal: timeout.controller.signal,
+        maxRetries: 0,
         onChunk: ({ chunk }) => {
+          outputStarted = true;
           if (
             firstModelTokenMs === undefined &&
             ['text-delta', 'reasoning-delta', 'tool-call'].includes(chunk.type)
@@ -514,28 +698,42 @@ export function createChatRouter(options = {}) {
         onError: ({ error }) => {
           reportFailure(
             timeout.didTimeout() ? timeout.error : error,
-            stage
+            stage,
+            undefined,
+            getModelName(retryingModel)
           );
         }
       });
 
       await withChatTimeout(
-        result.pipeUIMessageStreamToResponse(response, {
-          onError: (error) => {
-            const category = reportFailure(
-              timeout.didTimeout() ? timeout.error : error,
-              stage
-            );
-            return developmentMode
-              ? category
-              : 'The assistant could not complete this request.';
-          },
-          redactToolErrors: true
-        }),
+        result.pipeUIMessageStreamToResponse(
+          createGuardedStreamResponse(
+            response,
+            () => clientDisconnected || timeout.controller.signal.aborted
+          ),
+          {
+            onError: (error) => {
+              const category = reportFailure(
+                timeout.didTimeout() ? timeout.error : error,
+                stage,
+                undefined,
+                getModelName(retryingModel)
+              );
+              return developmentMode
+                ? category
+                : 'The assistant could not complete this request.';
+            },
+            redactToolErrors: true
+          }
+        ),
         timeout
       );
     } catch (error) {
-      failure = timeout.didTimeout() ? timeout.error : error;
+      failure = clientDisconnected
+        ? undefined
+        : timeout.didTimeout()
+          ? timeout.error
+          : error;
     } finally {
       if (mcpClient) {
         const closePromise = mcpClient.close();
@@ -544,6 +742,13 @@ export function createChatRouter(options = {}) {
         } catch (error) {
           if (timeout.didTimeout()) {
             failure = timeout.error;
+            closePromise.catch((closeError) => {
+              reportFailure(
+                new ChatFailure('mcp_connection', closeError),
+                'mcp_connection'
+              );
+            });
+          } else if (clientDisconnected) {
             closePromise.catch((closeError) => {
               reportFailure(
                 new ChatFailure('mcp_connection', closeError),
@@ -561,7 +766,11 @@ export function createChatRouter(options = {}) {
         mcpConnectionMs = elapsedMilliseconds(mcpStartedAt);
         logChatTiming(logger, 'mcp_connection', {
           durationMs: mcpConnectionMs,
-          outcome: timeout.didTimeout() ? 'timed_out' : 'failed'
+          outcome: clientDisconnected
+            ? 'disconnected'
+            : timeout.didTimeout()
+              ? 'timed_out'
+              : 'failed'
         });
       }
       clearTimeout(timeout.timer);
@@ -570,11 +779,13 @@ export function createChatRouter(options = {}) {
         mcpConnectionMs,
         firstModelTokenMs,
         toolCallCount,
-        outcome: timeout.didTimeout()
-          ? 'timed_out'
-          : failure
-            ? 'failed'
-            : 'completed'
+        outcome: clientDisconnected
+          ? 'disconnected'
+          : timeout.didTimeout()
+            ? 'timed_out'
+            : failure
+              ? 'failed'
+              : 'completed'
       });
     }
     if (timeout.didTimeout() && !failure) failure = timeout.error;
@@ -582,12 +793,23 @@ export function createChatRouter(options = {}) {
       const category = reportFailure(
         failure,
         stage,
+        clientDisconnected ||
+        response.destroyed ||
+        response.writableEnded ||
         response.headersSent
           ? undefined
           : timeout.didTimeout()
             ? 504
-            : 502
+            : 502,
+        getModelName(retryingModel || model)
       );
+      if (
+        clientDisconnected ||
+        response.destroyed ||
+        response.writableEnded
+      ) {
+        return;
+      }
       if (!response.headersSent) {
         return sendChatFailure(
           response,
@@ -609,6 +831,18 @@ export function createChatRouter(options = {}) {
         }
       }
     }
+  };
+
+  router.post('/', authenticate, (request, response) => {
+    handleChatRequest(request, response).catch((error) => {
+      logger.error(
+        'Chat route failure:',
+        JSON.stringify({ errorClass: getErrorClass(error) })
+      );
+      if (response.destroyed || response.writableEnded) return;
+      if (response.headersSent) return response.end();
+      return response.status(500).json({ error: 'Chat request failed' });
+    });
   });
 
   return router;

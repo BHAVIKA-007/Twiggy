@@ -1,12 +1,26 @@
 import assert from 'node:assert/strict';
 import express from 'express';
+import { request as httpRequest } from 'node:http';
 import { once } from 'node:events';
 import test from 'node:test';
 import request from 'supertest';
+import { createMCPClient } from '@ai-sdk/mcp';
+import {
+  Client,
+  StreamableHTTPClientTransport
+} from '@modelcontextprotocol/client';
 import { createMcpRouter } from '../src/routes/mcp.js';
-import { createChatRouter } from '../src/routes/chat.js';
+import {
+  CHAT_TIMEOUT_MS,
+  createChatRouter
+} from '../src/routes/chat.js';
 import { hashToken } from '../src/services/auth.js';
-import { APICallError, NoSuchModelError, RetryError } from 'ai';
+import {
+  APICallError,
+  NoSuchModelError,
+  RetryError,
+  streamText
+} from 'ai';
 import { MockLanguageModelV3 } from 'ai/test';
 import { simulateReadableStream } from 'ai';
 
@@ -125,6 +139,8 @@ function createChatApp({
   googleApiKey,
   logger,
   stream,
+  fallbackModel,
+  waitBeforeRetry,
   timeoutMs
 }) {
   const app = express();
@@ -142,9 +158,55 @@ function createChatApp({
   if (googleApiKey !== undefined) chatOptions.googleApiKey = googleApiKey;
   if (logger !== undefined) chatOptions.logger = logger;
   if (stream !== undefined) chatOptions.stream = stream;
+  if (fallbackModel !== undefined) {
+    chatOptions.fallbackModel = fallbackModel;
+  }
+  if (waitBeforeRetry !== undefined) {
+    chatOptions.waitBeforeRetry = waitBeforeRetry;
+  }
   if (timeoutMs !== undefined) chatOptions.timeoutMs = timeoutMs;
   app.use('/api/chat', createChatRouter(chatOptions));
   return app;
+}
+
+async function startIntegratedChatServer(t, options) {
+  const app = express();
+  app.use(express.json());
+  app.get('/health', (_request, response) => {
+    response.status(200).json({ status: 'ok' });
+  });
+  app.use('/mcp', createMcpRouter({ UserModel: createUserModel() }));
+
+  let server;
+  const chatOptions = {
+    UserModel: createUserModel(),
+    mcpUrl: 'http://127.0.0.1:0/mcp',
+    toolApprovalSecret: 'test-approval-secret',
+    developmentMode: true,
+    createMcpClient: (clientOptions) =>
+      createMCPClient({
+        ...clientOptions,
+        transport: {
+          ...clientOptions.transport,
+          url: `http://127.0.0.1:${server.address().port}/mcp`
+        }
+      }),
+    ...options
+  };
+  app.use('/api/chat', createChatRouter(chatOptions));
+
+  server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(
+    () =>
+      new Promise((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      })
+  );
+  return {
+    server,
+    url: `http://127.0.0.1:${server.address().port}`
+  };
 }
 
 function userMessage(text = 'Find something for dinner') {
@@ -639,6 +701,198 @@ test('production chat errors remain generic and omit failure categories', async 
   assert.match(entries.join(' '), /"category":"rate_limit_or_quota"/);
 });
 
+test('chat uses a 30-second overall timeout', () => {
+  assert.equal(CHAT_TIMEOUT_MS, 30_000);
+});
+
+test('chat retries provider overload once and succeeds on the primary model', async (t) => {
+  const mcpUrl = await startMcpServer(t);
+  const { entries, timings, logger } = failureLogger();
+  const retryDelays = [];
+  let primaryCalls = 0;
+  let fallbackCalls = 0;
+  const model = new MockLanguageModelV3({
+    modelId: 'primary-test-model',
+    doStream: async () => {
+      primaryCalls += 1;
+      if (primaryCalls === 1) {
+        throw googleFailure(503, 'UNAVAILABLE', 'ServiceUnavailable');
+      }
+      return createStream(textChunks('Recovered after retry.'));
+    }
+  });
+  const fallbackModel = new MockLanguageModelV3({
+    modelId: 'fallback-test-model',
+    doStream: async () => {
+      fallbackCalls += 1;
+      return createStream(textChunks('Fallback response.'));
+    }
+  });
+  const response = await postChat(
+    createChatApp({
+      mcpUrl,
+      model,
+      fallbackModel,
+      waitBeforeRetry: async (milliseconds) => {
+        retryDelays.push(milliseconds);
+      },
+      developmentMode: true,
+      logger
+    })
+  );
+
+  assert.equal(response.status, 200);
+  assert.match(response.text, /Recovered after retry/);
+  assert.equal(primaryCalls, 2);
+  assert.equal(fallbackCalls, 0);
+  assert.deepEqual(retryDelays, [1_000]);
+  assert.match(entries.join(' '), /"category":"provider_unavailable"/);
+  assert.match(entries.join(' '), /"modelName":"primary-test-model"/);
+  assert.match(timings.join(' '), /"category":"provider_unavailable"/);
+  assert.doesNotMatch(
+    `${entries.join(' ')} ${timings.join(' ')}`,
+    /PRIVATE_|chat-test-token/
+  );
+});
+
+test('chat reports overload when both primary and fallback models return 503', async (t) => {
+  const mcpUrl = await startMcpServer(t);
+  const { entries, timings, logger } = failureLogger();
+  const retryDelays = [];
+  let primaryCalls = 0;
+  let fallbackCalls = 0;
+  const model = new MockLanguageModelV3({
+    modelId: 'primary-test-model',
+    doStream: async () => {
+      primaryCalls += 1;
+      throw googleFailure(503, 'UNAVAILABLE', 'ServiceUnavailable');
+    }
+  });
+  const fallbackModel = new MockLanguageModelV3({
+    modelId: 'fallback-test-model',
+    doStream: async () => {
+      fallbackCalls += 1;
+      throw googleFailure(503, 'UNAVAILABLE', 'ServiceUnavailable');
+    }
+  });
+  const response = await postChat(
+    createChatApp({
+      mcpUrl,
+      model,
+      fallbackModel,
+      waitBeforeRetry: async (milliseconds) => {
+        retryDelays.push(milliseconds);
+      },
+      developmentMode: true,
+      logger
+    })
+  );
+
+  assert.equal(response.status, 200);
+  assert.match(response.text, /provider_unavailable/);
+  assert.doesNotMatch(response.text, /PRIVATE_/);
+  assert.equal(primaryCalls, 2);
+  assert.equal(fallbackCalls, 1);
+  assert.deepEqual(retryDelays, [1_000]);
+  assert.match(entries.join(' '), /"category":"provider_unavailable"/);
+  assert.match(entries.join(' '), /"modelName":"primary-test-model"/);
+  assert.match(timings.join(' '), /"modelName":"fallback-test-model"/);
+});
+
+test('chat returns fallback output after primary overload persists', async (t) => {
+  const mcpUrl = await startMcpServer(t);
+  const { timings, logger } = failureLogger();
+  const retryDelays = [];
+  let primaryCalls = 0;
+  let fallbackCalls = 0;
+  const model = new MockLanguageModelV3({
+    modelId: 'primary-test-model',
+    doStream: async () => {
+      primaryCalls += 1;
+      throw googleFailure(503, 'UNAVAILABLE', 'ServiceUnavailable');
+    }
+  });
+  const fallbackModel = new MockLanguageModelV3({
+    modelId: 'fallback-test-model',
+    doStream: async () => {
+      fallbackCalls += 1;
+      return createStream(textChunks('Recovered with fallback.'));
+    }
+  });
+  const response = await postChat(
+    createChatApp({
+      mcpUrl,
+      model,
+      fallbackModel,
+      waitBeforeRetry: async (milliseconds) => {
+        retryDelays.push(milliseconds);
+      },
+      developmentMode: true,
+      logger
+    })
+  );
+
+  assert.equal(response.status, 200);
+  assert.match(response.text, /Recovered with fallback/);
+  assert.equal(primaryCalls, 2);
+  assert.equal(fallbackCalls, 1);
+  assert.deepEqual(retryDelays, [1_000]);
+  assert.match(timings.join(' '), /"event":"model_fallback"/);
+  assert.match(timings.join(' '), /"modelName":"fallback-test-model"/);
+});
+
+test('chat does not switch models after streamed tool output', async (t) => {
+  const mcpUrl = await startMcpServer(t, {
+    viewCartService: async (userId) => createCart(userId)
+  });
+  const { entries, logger } = failureLogger();
+  const retryDelays = [];
+  let primaryCalls = 0;
+  let fallbackCalls = 0;
+  const model = new MockLanguageModelV3({
+    modelId: 'primary-test-model',
+    doStream: async () => {
+      primaryCalls += 1;
+      if (primaryCalls === 1) {
+        return createStream(
+          [toolCallChunk('view_cart', {})],
+          'tool-calls'
+        );
+      }
+      throw googleFailure(503, 'UNAVAILABLE', 'ServiceUnavailable');
+    }
+  });
+  const fallbackModel = new MockLanguageModelV3({
+    modelId: 'fallback-test-model',
+    doStream: async () => {
+      fallbackCalls += 1;
+      return createStream(textChunks('Must not switch.'));
+    }
+  });
+  const response = await postChat(
+    createChatApp({
+      mcpUrl,
+      model,
+      fallbackModel,
+      waitBeforeRetry: async (milliseconds) => {
+        retryDelays.push(milliseconds);
+      },
+      developmentMode: true,
+      logger
+    }),
+    'Show my cart'
+  );
+
+  assert.equal(response.status, 200);
+  assert.match(response.text, /tool-output-available/);
+  assert.match(response.text, /provider_unavailable/);
+  assert.equal(primaryCalls, 3);
+  assert.equal(fallbackCalls, 0);
+  assert.deepEqual(retryDelays, [1_000]);
+  assert.match(entries.join(' '), /"modelName":"primary-test-model"/);
+  assert.doesNotMatch(response.text, /Must not switch/);
+});
+
 test('chat timeout stops an MCP connection that never resolves', async () => {
   const { entries, timings, logger } = failureLogger();
   let connectionSignal;
@@ -722,4 +976,115 @@ test('chat timeout ends a stalled model stream with the timeout category', async
   assert.match(response.text, /data: \[DONE\]/);
   assert.match(entries.join(' '), /"category":"chat_timeout"/);
   assert.match(timings.join(' '), /"event":"total".*"outcome":"timed_out"/);
+});
+
+test('chat timeout aborts a silent model and ignores its late response writes', async (t) => {
+  const timeoutMs = 30;
+  let modelSignal;
+  let lateWriteResult;
+  const model = new MockLanguageModelV3({
+    doStream: ({ abortSignal }) => {
+      modelSignal = abortSignal;
+      return new Promise(() => {});
+    }
+  });
+  const stream = (options) => {
+    const result = streamText(options);
+    return {
+      pipeUIMessageStreamToResponse(response, pipeOptions) {
+        const writing = result.pipeUIMessageStreamToResponse(
+          response,
+          pipeOptions
+        );
+        setTimeout(() => {
+          lateWriteResult = response.write('data: late model output\n\n');
+          response.end();
+        }, timeoutMs + 30);
+        return writing;
+      }
+    };
+  };
+  const { server, url } = await startIntegratedChatServer(t, {
+    model,
+    stream,
+    timeoutMs
+  });
+  const response = await request(server)
+    .post('/api/chat')
+    .set('Authorization', `Bearer ${token}`)
+    .send(uiChatRequest([userMessage('hi')]));
+
+  assert.equal(response.status, 200);
+  assert.match(response.text, /"type":"error","errorText":"chat_timeout"/);
+  assert.equal(modelSignal.aborted, true);
+  await new Promise((resolve) => setTimeout(resolve, timeoutMs + 50));
+  assert.equal(lateWriteResult, false);
+
+  const health = await request(server).get('/health');
+  assert.equal(health.status, 200);
+  assert.deepEqual(health.body, { status: 'ok' });
+
+  const client = new Client({ name: 'chat-timeout-health-check', version: '1.0.0' });
+  const transport = new StreamableHTTPClientTransport(new URL(`${url}/mcp`), {
+    requestInit: { headers: { Authorization: `Bearer ${token}` } }
+  });
+  t.after(async () => {
+    await client.close();
+    await transport.close();
+  });
+  await client.connect(transport);
+  const tools = await client.listTools();
+  assert.equal(tools.tools.length, 8);
+});
+
+test('chat aborts model work when the client disconnects mid-stream', async (t) => {
+  let modelSignal;
+  const model = new MockLanguageModelV3({
+    doStream: ({ abortSignal }) => {
+      modelSignal = abortSignal;
+      return { stream: new ReadableStream({ start() {} }) };
+    }
+  });
+  const { server, url } = await startIntegratedChatServer(t, {
+    model,
+    timeoutMs: 1_000
+  });
+  await new Promise((resolve, reject) => {
+    const outgoing = httpRequest(
+      `${url}/api/chat`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        }
+      },
+      (incoming) => {
+        incoming.once('data', () => {
+          outgoing.destroy();
+          resolve();
+        });
+      }
+    );
+    outgoing.once('error', (error) => {
+      if (error.code !== 'ECONNRESET') reject(error);
+    });
+    outgoing.end(JSON.stringify(uiChatRequest([userMessage('hi')])));
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(modelSignal.aborted, true);
+  const health = await request(server).get('/health');
+  assert.equal(health.status, 200);
+  const client = new Client({ name: 'chat-disconnect-health-check', version: '1.0.0' });
+  const transport = new StreamableHTTPClientTransport(new URL(`${url}/mcp`), {
+    requestInit: { headers: { Authorization: `Bearer ${token}` } }
+  });
+  t.after(async () => {
+    await client.close();
+    await transport.close();
+  });
+  await client.connect(transport);
+  const tools = await client.listTools();
+  assert.equal(tools.tools.length, 8);
 });
