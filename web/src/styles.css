@@ -1,0 +1,606 @@
+:root {
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  color: #252b25;
+  background: #f5f2eb;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+}
+
+button,
+input,
+select {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+.auth-layout {
+  display: grid;
+  grid-template-columns: minmax(320px, 0.9fr) minmax(420px, 1.1fr);
+  min-height: 100vh;
+  padding: 28px;
+  gap: 28px;
+}
+
+.intro-panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  overflow: hidden;
+  min-height: 660px;
+  padding: clamp(32px, 6vw, 88px);
+  border-radius: 28px;
+  color: #f8f6ec;
+  background:
+    radial-gradient(circle at 85% 20%, rgba(216, 174, 106, 0.34), transparent 27%),
+    linear-gradient(145deg, #193c32, #285a47 62%, #3b7558);
+}
+
+.intro-panel::after {
+  position: absolute;
+  right: -120px;
+  bottom: -180px;
+  width: 420px;
+  height: 420px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 50%;
+  box-shadow: 0 0 0 32px rgba(255, 255, 255, 0.035), 0 0 0 64px rgba(255, 255, 255, 0.025);
+  content: '';
+}
+
+.brand-mark {
+  display: grid;
+  width: 54px;
+  height: 54px;
+  place-items: center;
+  border-radius: 18px;
+  color: #234637;
+  background: #f1d08b;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-size: 26px;
+  font-weight: 800;
+}
+
+.brand-mark.small {
+  width: 38px;
+  height: 38px;
+  border-radius: 13px;
+  font-size: 19px;
+}
+
+.eyebrow {
+  margin: 0 0 12px;
+  color: #8d9f89;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.15em;
+}
+
+.intro-panel .eyebrow {
+  margin-top: 54px;
+  color: #e7c77f;
+}
+
+.intro-panel h1,
+.conversation-heading h1 {
+  max-width: 530px;
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-size: clamp(38px, 5vw, 66px);
+  letter-spacing: -0.055em;
+  line-height: 1.07;
+}
+
+.intro-copy {
+  max-width: 410px;
+  margin: 24px 0 0;
+  color: #d3ded5;
+  font-size: 17px;
+  line-height: 1.7;
+}
+
+.intro-note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 60px;
+  color: #e3e8de;
+  font-size: 14px;
+}
+
+.intro-note span {
+  color: #f1d08b;
+  font-size: 19px;
+}
+
+.auth-panel {
+  width: min(100%, 560px);
+  align-self: center;
+  justify-self: center;
+  padding: 24px clamp(22px, 4vw, 52px) 42px;
+}
+
+.auth-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 5px;
+  border: 1px solid #e6e2d9;
+  border-radius: 14px;
+  background: #efede6;
+}
+
+.auth-tabs button {
+  min-height: 42px;
+  border: 0;
+  border-radius: 10px;
+  color: #7a7f75;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.auth-tabs button.active {
+  color: #264636;
+  background: #fff;
+  box-shadow: 0 2px 8px rgba(40, 48, 37, 0.08);
+}
+
+.auth-heading {
+  margin: 34px 0 24px;
+}
+
+.auth-heading .eyebrow {
+  margin-bottom: 8px;
+}
+
+.auth-heading h2 {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-size: 28px;
+  letter-spacing: -0.04em;
+}
+
+.auth-heading > p:last-child {
+  margin: 8px 0 0;
+  color: #777d73;
+  font-size: 14px;
+}
+
+.auth-form {
+  display: grid;
+  gap: 16px;
+}
+
+.auth-form > label,
+.form-row > label {
+  display: grid;
+  gap: 7px;
+  color: #454c43;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.auth-form input:not([type='checkbox']),
+.auth-form select,
+.composer input {
+  width: 100%;
+  min-height: 46px;
+  padding: 0 13px;
+  border: 1px solid #dcded5;
+  border-radius: 10px;
+  outline: none;
+  color: #273128;
+  background: #fff;
+  font-size: 14px;
+}
+
+.auth-form input:focus,
+.auth-form select:focus,
+.composer input:focus {
+  border-color: #4f8064;
+  box-shadow: 0 0 0 3px rgba(79, 128, 100, 0.13);
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.allergen-fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.allergen-fieldset legend {
+  margin-bottom: 9px;
+  color: #454c43;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.allergen-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.check-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 31px;
+  padding: 0 9px;
+  border: 1px solid #e0e3da;
+  border-radius: 999px;
+  color: #5d665b;
+  background: #fff;
+  font-size: 11px;
+  text-transform: capitalize;
+}
+
+.check-option:has(input:checked) {
+  border-color: #79a287;
+  color: #28523c;
+  background: #edf4ed;
+}
+
+.check-option input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: #35704d;
+}
+
+.form-error {
+  margin: 0;
+  padding: 11px 12px;
+  border-radius: 9px;
+  color: #923d33;
+  background: #fff0ed;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.primary-button {
+  min-height: 48px;
+  margin-top: 3px;
+  border: 0;
+  border-radius: 11px;
+  color: #fff;
+  background: #28543e;
+  font-size: 14px;
+  font-weight: 700;
+  transition: background 150ms ease, transform 150ms ease;
+}
+
+.primary-button:hover:not(:disabled) {
+  transform: translateY(-1px);
+  background: #1d4431;
+}
+
+.primary-button:disabled {
+  cursor: wait;
+  opacity: 0.7;
+}
+
+.chat-layout {
+  min-height: 100vh;
+  padding: 0 5vw 40px;
+}
+
+.chat-header {
+  display: flex;
+  height: 78px;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid #e3e2d8;
+}
+
+.header-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: #294536;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-size: 15px;
+  font-weight: 800;
+  text-decoration: none;
+}
+
+.logout-button {
+  padding: 9px 14px;
+  border: 1px solid #dedfd5;
+  border-radius: 9px;
+  color: #4f594e;
+  background: #fff;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.chat-content {
+  display: grid;
+  width: min(1120px, 100%);
+  min-height: min(700px, calc(100vh - 150px));
+  grid-template-columns: minmax(0, 1fr) 310px;
+  margin: 36px auto 0;
+  gap: 22px;
+}
+
+.conversation-panel,
+.cart-panel {
+  border: 1px solid #e4e3db;
+  border-radius: 20px;
+  background: #fff;
+}
+
+.conversation-panel {
+  display: flex;
+  min-height: 600px;
+  flex-direction: column;
+  padding: clamp(22px, 4vw, 42px);
+}
+
+.conversation-heading h1 {
+  font-size: clamp(30px, 4vw, 44px);
+}
+
+.conversation-heading > p:last-child {
+  margin: 10px 0 0;
+  color: #7e857b;
+  font-size: 14px;
+}
+
+.message-list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 12px;
+  padding: 28px 0;
+}
+
+.empty-messages {
+  align-self: center;
+  margin: auto;
+  color: #9a9f96;
+  font-size: 13px;
+}
+
+.message-bubble {
+  max-width: min(80%, 520px);
+  margin: 0;
+  padding: 12px 16px;
+  border-radius: 16px 16px 4px 16px;
+  color: #fff;
+  background: #315d45;
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.composer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.composer input {
+  min-height: 50px;
+  border-radius: 13px;
+  background: #fafaf7;
+}
+
+.composer button {
+  display: grid;
+  width: 46px;
+  height: 46px;
+  flex: 0 0 auto;
+  place-items: center;
+  border: 0;
+  border-radius: 13px;
+  color: #fff;
+  background: #315d45;
+  font-size: 24px;
+}
+
+.composer button:disabled {
+  cursor: default;
+  background: #b7c1b6;
+}
+
+.cart-panel {
+  display: flex;
+  flex-direction: column;
+  padding: 25px 22px;
+}
+
+.cart-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.cart-heading .eyebrow {
+  margin-bottom: 6px;
+}
+
+.cart-heading h2 {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-size: 20px;
+  letter-spacing: -0.035em;
+}
+
+.cart-count {
+  display: grid;
+  width: 29px;
+  height: 29px;
+  place-items: center;
+  border-radius: 50%;
+  color: #45634d;
+  background: #edf3ea;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.empty-cart {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 10px;
+  text-align: center;
+}
+
+.cart-illustration {
+  display: grid;
+  width: 68px;
+  height: 68px;
+  place-items: center;
+  border-radius: 24px;
+  color: #537359;
+  background: #eff3e8;
+  font-size: 40px;
+  transform: rotate(90deg);
+}
+
+.empty-cart h3 {
+  margin: 20px 0 7px;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-size: 15px;
+}
+
+.empty-cart p {
+  max-width: 190px;
+  margin: 0;
+  color: #899087;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.cart-total {
+  display: flex;
+  justify-content: space-between;
+  padding-top: 17px;
+  border-top: 1px solid #eeeee8;
+  color: #72796f;
+  font-size: 13px;
+}
+
+.cart-total strong {
+  color: #2f3d31;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  clip-path: inset(50%);
+}
+
+@media (max-width: 850px) {
+  .auth-layout {
+    grid-template-columns: 1fr;
+    padding: 14px;
+  }
+
+  .intro-panel {
+    min-height: 310px;
+    padding: 34px;
+  }
+
+  .intro-panel .eyebrow {
+    margin-top: 28px;
+  }
+
+  .intro-panel h1 {
+    max-width: 600px;
+    font-size: clamp(38px, 8vw, 58px);
+  }
+
+  .intro-copy {
+    max-width: 520px;
+    margin-top: 14px;
+    font-size: 15px;
+  }
+
+  .intro-note {
+    margin-top: 25px;
+  }
+
+  .auth-panel {
+    padding-top: 10px;
+  }
+
+  .chat-content {
+    grid-template-columns: 1fr;
+  }
+
+  .conversation-panel {
+    min-height: 520px;
+  }
+
+  .cart-panel {
+    min-height: 280px;
+  }
+}
+
+@media (max-width: 480px) {
+  .auth-layout {
+    gap: 12px;
+  }
+
+  .intro-panel {
+    min-height: 285px;
+    padding: 25px;
+    border-radius: 20px;
+  }
+
+  .intro-panel h1 {
+    font-size: 38px;
+  }
+
+  .auth-panel {
+    padding-right: 8px;
+    padding-left: 8px;
+  }
+
+  .form-row {
+    grid-template-columns: 1fr;
+  }
+
+  .chat-layout {
+    padding: 0 14px 24px;
+  }
+
+  .chat-content {
+    margin-top: 18px;
+    gap: 14px;
+  }
+
+  .conversation-panel {
+    min-height: 480px;
+    padding: 22px 17px;
+  }
+}

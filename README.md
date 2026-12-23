@@ -240,6 +240,8 @@ Order destination uses the city-average coordinates of all restaurants in the us
 ## Development
 
 - `npm run dev` starts the server in watch mode.
+- `npm run web:dev` starts the Vite app at `http://localhost:5173` and proxies API requests to the local server at port `3000`. Run it in a second terminal alongside `npm run dev`; the server needs a reachable MongoDB configured through `MONGODB_URI`.
+- `npm run build` builds the React app into `web/dist`. `npm start` serves that build at `/` and supports browser-page routes; API paths continue to be handled by Express.
 - `npm start` starts the server.
 - `npm run seed` validates and upserts the dataset by ID.
 - `npm test` runs the Node.js test suite.
@@ -261,7 +263,7 @@ The app reads the port from `process.env.PORT` (with a local fallback of `3000`)
 2. Select **New → Web Service**, connect the repository, and configure:
    - **Runtime:** Node
    - **Region:** Singapore
-   - **Build Command:** `npm ci`
+   - **Build Command:** `npm ci && npm run build`
    - **Start Command:** `npm start`
    - **Health Check Path:** `/health`
 3. Add the required environment variable:
