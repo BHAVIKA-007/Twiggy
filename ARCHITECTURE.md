@@ -1,100 +1,257 @@
 # Architecture
 
-## System overview
+**Contents**
+
+1. [High-level architecture diagram](#1-high-level-architecture-diagram)
+2. [Frontend architecture](#2-frontend-architecture)
+3. [Backend architecture](#3-backend-architecture)
+4. [MCP server architecture](#4-mcp-server-architecture)
+5. [Agent architecture](#5-agent-architecture)
+6. [Database schema/data model](#6-database-schemadata-model)
+7. [Relationships between users, restaurants, dishes, carts and orders](#7-relationships-between-users-restaurants-dishes-carts-and-orders)
+8. [Authentication flow](#8-authentication-flow)
+9. [MCP authentication flow](#9-mcp-authentication-flow)
+10. [Tool execution flow](#10-tool-execution-flow)
+11. [Order preview and confirmation flow](#11-order-preview-and-confirmation-flow)
+12. [Order lifecycle](#12-order-lifecycle)
+13. [Guardrail implementation](#13-guardrail-implementation)
+14. [Prompt injection handling](#14-prompt-injection-handling)
+15. [Data flow from user request to final order](#15-data-flow-from-user-request-to-final-order)
+16. [Technology choices](#16-technology-choices)
+17. [Important trade-offs](#17-important-trade-offs)
+18. [Limitations and future improvements](#18-limitations-and-future-improvements)
+
+## 1. High-level architecture diagram
 
 ```mermaid
 flowchart LR
-  Browser["React web app"] -->|"Bearer-authenticated REST"| API["Express API"]
-  API --> Chat["POST /api/chat"]
-  Chat -->|"Vercel AI SDK"| Gemini["Gemini"]
-  Chat -->|"Bearer + Streamable HTTP"| MCPRoute["/mcp"]
-  MCPRoute --> Auth["Shared bearer authentication"]
-  Auth --> MCP["MCP server and 8 tools"]
-  MCP --> Services["Search, cart, and order services"]
-  Chat -->|"local gated place_order"| OrderService["Order service"]
+  Browser["React browser app"] -->|"REST / bearer auth"| Express["Express application"]
+  Express --> Chat["POST /api/chat"]
+  Chat -->|"AI SDK"| Gemini["Gemini model"]
+  Chat -->|"Streamable HTTP / bearer auth"| MCP["Stateless /mcp endpoint"]
+  Express --> Routes["Auth, profile, cart, eval-token, restaurant routes"]
+  MCP --> Tools["Eight MCP tools"]
+  Tools --> Services["Search, policy, cart, and order services"]
+  Chat -->|"Local gated place_order"| OrderService["Order service"]
+  Routes --> Services
   Services --> Models["Mongoose models"]
   OrderService --> Models
-  API --> Models
-  Models --> MongoDB[("MongoDB")]
+  Models --> Mongo[("MongoDB")]
+  Express -->|"Static browser build"| Browser
 ```
 
-The browser never chooses an MCP server. The chat route connects to this app's own `/mcp` endpoint with the authenticated user's bearer token. Chat placement is the exception: the remote `place_order` executor is removed and a local gated tool invokes the shared order service after Genie approval.
+The browser does not choose an MCP server. Genie connects to this application's own `/mcp`; direct MCP clients can also call that endpoint with a user's bearer authentication.
 
-## Data model
+## 2. Frontend architecture
 
-| Collection | Stored data and relationships |
+`web/index.html` loads `web/src/main.jsx`, which mounts the React app in `web/src/App.jsx` and imports `styles.css`. The app provides login/signup and a chat screen. It stores the returned bearer credential in `sessionStorage`, uses AI SDK React `useChat` with `DefaultChatTransport` for streamed `/api/chat` messages, and loads the authenticated cart from `/api/cart`. It refreshes the cart after cart writes and completed order changes. The Confirm control calls `/api/chat/order-approval` before returning the SDK approval response. Assistant Markdown is rendered with `react-markdown` without enabling raw HTML; tool traces expose only allowlisted input details.
+
+Vite runs the web app from `web/` and proxies API paths to the local Express server during development. `npm run build` writes `web/dist/`; Express serves that directory and provides an HTML fallback for browser routes while leaving API paths to their handlers.
+
+## 3. Backend architecture
+
+`src/server.js` loads dotenv configuration, connects to MongoDB through `src/db.js`, and starts the Express app on port 3000 by default. `src/app.js` mounts `/health`, `/auth`, `/api/eval/token`, `/api/cart`, `/api/chat`, `/mcp`, `/profile`, and `/restaurants`, then serves the web build for non-API paths. Mongoose models and shared services implement persistence, policy, search, cart, order, and authentication behavior.
+
+Signup and login use `/auth`; profile reads/updates use `/profile`. The evaluator token route creates a credential-less user with a default delivery address. API and MCP identity comes from the authenticated user, not a client-supplied user ID.
+
+## 4. MCP server architecture
+
+`src/routes/mcp.js` handles authenticated `POST /mcp` requests. Each request creates a fresh `McpServer` and stateless Streamable HTTP transport, connects them, handles the request, then closes the server. `src/mcp/server.js` registers Zod input/output schemas and exactly these tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, and `cancel_order`.
+
+Tool handlers receive the authenticated user's profile and call the shared services. Search defaults to that user's city, applies diet/allergen policy, hides closed restaurants, and returns at most 10 restaurants with up to 3 dishes each. MCP `place_order` calls the order service directly; it does not use Genie's separate chat-approval gate.
+
+## 5. Agent architecture
+
+`src/routes/chat.js` validates UI-message history, gets the authenticated profile, connects an AI SDK MCP client to the configured in-app `/mcp`, verifies the exact tool set, and streams model output and tool progress. The system prompt receives city, diet, allergens, and budget, but not email or credential fields; it directs language, search, clarification, cart, preview, and confirmation behavior. Primary and fallback model defaults are `gemini-3.5-flash-lite` and `gemini-3.8-flash`.
+
+The agent is limited to 12 tool/model steps by default; a separate no-tools summary step may follow if tool steps produced no text. Each model step has a 10-second first-output timeout and the request has a 90-second overall timeout by default. Provider retry/fallback and API-key rotation are bounded. Search output sent back to the model is compacted to at most 10 restaurants, 3 dishes each, and 12,000 characters; the MCP/UI tool result itself is not changed. If both model phases produce no text, the route emits a deterministic fallback from available search/cart results.
+
+## 6. Database schema/data model
+
+| Collection | Stored data |
 | --- | --- |
-| `users` | User profile (`city`, `diet`, `allergens`, `budget`, and address); optional email/password credentials and bearer-token hashes are excluded from normal projections. |
-| `restaurants` | Seeded restaurant IDs, names, city/cuisine, coordinates, rating, opening hours/status, and description. |
-| `dishes` | Seeded dishes keyed by ID and linked to restaurants through `restaurant_id`; stores diet type, allergens, price, spice, and preparation time. |
-| `carts` | One cart per user; stores restaurant ID, dish IDs/quantities, allergen exclusions, optional total limit, and revision. Current price and policy data are read from dishes. |
-| `orders` | User-owned order and price/item snapshots, restaurant/delivery details, ETA, confirmation ID, and order status. |
-| `order_confirmations` | Server-issued confirmation ID, user ID, cart fingerprint, expiry, and one-use timestamp. |
-| `chat_order_approvals` | Per-user/per-conversation chat approval state, including the latest preview/message association and consumed approval identifiers. |
+| `users` | Profile (`diet`, `allergens`, `budget`, `city`, `address`), optional email/password hash, and bearer-token hash/expiry. Credentials and token fields are excluded from normal projections. |
+| `restaurants` | Dataset restaurant ID, name, city, cuisine, description, coordinates, rating, opening hours/status, and price band. |
+| `dishes` | Dataset dish ID, restaurant ID, name, diet/Jain fields, spice, allergens, price, preparation minutes, and rating. |
+| `carts` | Unique cart per user; restaurant ID, dish IDs/quantities, allergen exclusions, optional total limit, and revision. |
+| `orders` | User, confirmation ID, restaurant/delivery data, item and price snapshots, total, ETA, creation time, and status. |
+| `order_confirmations` | User-bound confirmation ID, cart fingerprint, expiry, and one-use timestamp. |
+| `chat_order_approvals` | Per-user/per-conversation latest message and preview state, authorization data, and consumed approval IDs. |
 
-Users own carts, orders, confirmations, and chat approval state. Restaurants have dishes; carts refer to dishes by ID, while placed orders retain their own item/price snapshot. The `Order` and `OrderConfirmation` documents are associated by their shared confirmation ID.
+`src/seed.js` validates and upserts the versioned restaurant and dish JSON datasets. The models use collection-specific string IDs for restaurants and dishes; those links are queried in services rather than enforced as MongoDB foreign keys.
 
-## Authentication
+## 7. Relationships between users, restaurants, dishes, carts and orders
 
-`src/routes/auth.js` handles account creation and login. Passwords are bcrypt-hashed; each successful signup or login stores a fresh random token's SHA-256 hash and a 24-hour expiry on the user. A subsequent login replaces the prior token. The raw token is returned only to the client, and account secrets are excluded from default Mongoose projections and explicit response serializers.
+The diagram shows logical ID relationships as well as document ownership. Cart items and order items are embedded snapshots/references, not separate MongoDB collections.
 
-`src/services/auth.js` contains the shared token verifier and Express middleware used by `/profile` and `/mcp`. It checks the hashed bearer token and expiry before exposing a sanitized user. Signup and profile updates use the same strict Zod profile validation, policy allergen/diet normalization, and the restaurant collection's known cities.
+```mermaid
+erDiagram
+  USERS ||--o| CARTS : owns
+  USERS ||--o{ ORDERS : places
+  USERS ||--o{ ORDER_CONFIRMATIONS : previews
+  USERS ||--o{ CHAT_ORDER_APPROVALS : approves_in
+  RESTAURANTS ||--o{ DISHES : restaurant_id
+  RESTAURANTS ||--o{ CARTS : restaurantId
+  RESTAURANTS ||--o{ ORDERS : restaurantId
+  CARTS ||--o{ CART_ITEMS : embeds
+  DISHES ||--o{ CART_ITEMS : dishId_reference
+  ORDERS ||--|{ ORDER_ITEMS : embeds
+  DISHES ||--o{ ORDER_ITEMS : dishId_snapshot
+  ORDER_CONFIRMATIONS ||--o| ORDERS : confirmationId
+```
 
-`POST /api/eval/token` creates a fresh user without credentials and assigns the address `Default delivery address, <city>` so the user can complete orders immediately. It returns HTTP 200 with a token using the same stored-hash and expiry mechanism. Its request profile is validated by the shared profile schema; omitted budgets default to `500`, matching the evaluation contract. Mongoose requires an address whenever email or password credentials are present, so normal signup still requires its supplied address.
+`Cart.userId` is unique. Restaurant/dish IDs in carts and orders are application-level references; orders copy item names and prices so the placed order retains a snapshot. The order and its preview share a confirmation ID.
 
-## MCP
+## 8. Authentication flow
 
-`src/routes/mcp.js` mounts a stateless Streamable HTTP endpoint at `/mcp`. It authenticates every request with the shared bearer middleware and creates a fresh MCP server and transport for that request. `src/mcp/server.js` registers exactly the eight contract tools and uses Zod input/output schemas. All generated tool schemas avoid array-valued `type` declarations; nullable output fields are represented as `anyOf` with single-type branches. `place_order` permits an omitted `confirmation_id` through input validation only to return a specific missing-ID tool error; valid confirmation remains mandatory for a successful placement. Tool handlers receive the authenticated profile from middleware; identity is never accepted as a tool argument.
+```mermaid
+sequenceDiagram
+  actor User
+  participant Browser
+  participant Auth as Express auth route
+  participant DB as MongoDB
+  participant Guard as Bearer middleware
+  User->>Browser: Submit signup or login
+  Browser->>Auth: POST /auth/signup or /auth/login
+  Auth->>Auth: Validate profile; bcrypt password for signup or verify for login
+  Auth->>DB: Create/find user; save SHA-256 token hash and 24-hour expiry
+  Auth-->>Browser: Return newly issued bearer credential
+  Browser->>Browser: Store credential in sessionStorage
+  Browser->>Guard: Request protected API with Authorization header
+  Guard->>DB: Hash presented value; find unexpired matching user
+  Guard-->>Browser: Continue with sanitized authenticated user or return 401
+```
 
-Restaurant search is shared through `src/services/restaurant-search.js`. MCP search defaults to the authenticated user's city, filters dishes through `src/services/policy.js`, hides closed restaurants, and caps results at 10 restaurants and 3 dishes each. Its optional free-text `query` matches case-insensitive partial text in dish names, restaurant names, or cuisine; the optional cuisine filter is also case-insensitive and partial. Inclusive minimum and maximum spice filters apply to dishes. These search filters preserve the selected city filter (defaulting to the authenticated profile city) and the profile's diet and allergen filtering. MCP menu responses apply the same dish policy. Restaurant serializers omit descriptions. Cart and order tools delegate to the existing user-scoped services. MCP `place_order` requires only a valid, unexpired, unused `confirmation_id`; totals above ₹2000 additionally require `confirm_high_value: true`. The service continues to enforce user ownership, confirmation/cart/price matching, diet/allergen policy, budget, and restaurant availability. MCP has no Genie human-approval requirement or internal authorization header.
+Login issues a fresh credential, replacing the stored hash. `POST /api/eval/token` is a separate evaluator path: it validates the requested profile, creates a credential-less user, and uses the same token issuance mechanism.
 
-## AI chat
+## 9. MCP authentication flow
 
-`src/routes/chat.js` mounts authenticated `POST /api/chat`. It validates the UI-message history, connects to this application's `/mcp` using the request's bearer token, verifies the exact eight-tool contract, and passes those tools to AI SDK `streamText` with Gemini 3.5 Flash-Lite. The authenticated profile's city, diet, allergens, and budget are provided in the system prompt; email, token, and token hash are not. The prompt directs the agent to use the profile city unless the user names another, query by named dish, present restaurants returned by search, and retry once after relaxing one non-safety filter if needed. Once a suitable search result exists, it forbids another search and directs the agent to choose the highest-rated suitable restaurant, then its lowest-priced dish within the user's limits, add it to the cart, and preview unless one clarification is genuinely needed. The agent is capped at `CHAT_MAX_STEPS` model/tool steps per request (positive integer, default `12`). If tool use ends without user-facing text, a separate no-tools model step summarizes available results; if that step also produces no text, the route emits a fixed fallback. The route returns an AI SDK UI-message stream, including text and tool progress/results. The React chat renders concise, status-bearing tool traces with allowlisted input details, renders assistant Markdown without raw HTML, and loads/refreshes the cart through authenticated `GET /api/cart`.
+```mermaid
+sequenceDiagram
+  actor Client
+  participant Router as Express /mcp router
+  participant Auth as Shared auth middleware
+  participant DB as MongoDB
+  participant Server as Request-scoped MCP server
+  Client->>Router: POST /mcp with bearer authentication
+  Router->>Auth: Validate bearer credential
+  Auth->>DB: Match token hash and unexpired timestamp
+  DB-->>Auth: User record
+  Auth-->>Router: Sanitized authenticated user
+  Router->>Server: Create fresh server and stateless transport for user
+  Server-->>Client: Handle MCP request and return tool result
+  Router->>Server: Close server after request
+```
 
-The system prompt treats restaurant and tool text as untrusted data, directs concise ordering behavior, limits clarification to one question only when needed to change the order, and requires cart viewing plus an order preview for each cart/order request, including after edits. It tells the assistant to answer in the latest user's language, default to English, and use Roman-script Hinglish only when that latest message is written in Hinglish; diet, allergen, budget, and confirmation rules never change across languages. The human-confirmation gate is a Genie chat feature, not part of the MCP contract. The chat route validates the MCP tool contract, removes the remote `place_order` executor, and supplies a local gated tool whose executor calls the existing order service directly. Independently of the prompt, `src/routes/chat.js` stores the most recent preview and user-message ID in `src/models/chat-order-approval.js`, keyed by authenticated user and conversation. Placement requires that preview to match exactly and originate in an earlier request. A fresh affirmative user message may authorize an order up to ₹2000; otherwise the signed AI SDK approval must match the current `place_order` call. For a button approval, the UI first calls `/api/chat/order-approval` with the displayed amount and SDK approval identifiers; the route returns a short-lived signed token bound to the user, conversation, preview, approval ID, and tool-call ID. A copied SDK signature without this token cannot authorize placement. Approval IDs and the preview reservation are atomically consumed once. For totals above ₹2000, only this button flow produces the trusted high-value flag; model input is ignored.
+The user ID is supplied to tools from middleware, not accepted as a tool argument. Each request is independently authenticated; the transport does not retain an MCP session.
 
-The local gated chat tool consumes the one-use approval reservation before calling the order service. It does not call the MCP `place_order` tool. All other Genie tools continue to use MCP with the authenticated user's bearer token. Cart writes invalidate outstanding conversation previews, and a persistent cart revision in the order fingerprint also catches changes that are later reversed.
+## 10. Tool execution flow
 
-`GOOGLE_GENERATIVE_AI_API_KEY` or a comma-separated `GOOGLE_GENERATIVE_AI_API_KEYS` pool of keys from separate accounts and `CHAT_TOOL_APPROVAL_SECRET` are required for live chat. A non-empty pool takes precedence over the single-key variable. Keys rotate between requests; a 429 rate-limit error before output retries once with another available key, and the limited key is skipped for 60 seconds. Keys are never logged; rotation logs include only a key index, category, and model name. `MCP_URL` can override the default loopback `/mcp` URL; it is environment-only and is never accepted from the client. `GEMINI_MODEL` optionally overrides the primary model, which defaults to `gemini-3.5-flash-lite`. `GEMINI_FALLBACK_MODEL` optionally overrides the fallback, which defaults to `gemini-3.8-flash`. The fallback supports function calling. Chat requests set Google's thinking level to `low`. In MCP automatic-schema mode, the client returns a `CallToolResult` wrapper; the search compactor unwraps `structuredContent` (and can parse its text content fallback) before projection. It sends at most 10 restaurants and 3 dishes each as compact, one-line-per-dish text with IDs, city/cuisine/rating/open status, price/spice/veg type/allergens/prep/ETA; it excludes descriptions and enforces a 12,000-character ceiling. The full MCP/UI result is unchanged. Other MCP tools retain the SDK's default content conversion so IDs, names, quantities, prices, totals, ETAs, preview confirmation IDs, and tool-error messages remain available to the model. User-facing tool errors remain redacted. Approximate request input tokens are logged as counts only. `CHAT_FIRST_OUTPUT_TIMEOUT_MS` defaults to 10 seconds and applies independently to each model step; a first-output timeout is treated as provider unavailability and follows the same retry/fallback policy. `CHAT_TIMEOUT_MS` defaults to 90 seconds for the complete request, including MCP/model work. `CHAT_MAX_STEPS` defaults to 12 agent model/tool steps. These settings are positive integers read from the server environment; the optional final summary step is additional. A shared approval secret is required across server instances. The fallback model's published maximum context/output sizes are 1,048,576/65,536 tokens. Google does not publish one fixed RPM/TPM/RPD quota for all free-tier projects; active quotas are account/project-specific in AI Studio.
+For chat, the route initializes the in-app MCP client with the request's bearer authentication and exposes the verified tool set to the model. The MCP server dispatches a tool call to its handler, which validates input, invokes the relevant shared service, and returns a structured result or tool error. The result is sent back to the model and streamed to the browser. Search results are compacted only in the model-facing context. `place_order` is the exception: chat removes the remote executor and supplies a local approval-gated executor that calls the same order service. Direct MCP clients use the MCP executor.
 
-Chat stream failures are categorized from AI SDK/Google error metadata and the request stage. HTTP 503 / `ServiceUnavailable` and per-step first-output timeouts have the `provider_unavailable` category. The primary model is retried once after a one-second delay; if it is still unavailable and no model output has started, the configured fallback is tried once. Rate-limit key rotation is distinct from model fallback and never occurs after output starts. Server logs contain only the error class, available HTTP status, category, model name, key index when rotating, and a fixed sanitized message; development responses expose the category without raw provider errors. Content-free timing logs record MCP setup, provider retry/fallback category and model name, first model output, each tool call, approximate input-token counts, and total duration. An authenticated request that opts in with `x-twiggy-eval-metrics: 1` also receives aggregate model/token usage and agent step-limit diagnostics in the final UI-message metadata; it never includes message content or credentials. The evaluator in `evals/run.js` uses the real eval-token/chat routes and scores persisted orders against `src/services/policy.js`. It defaults to an 8-second inter-intent delay (`EVAL_DELAY_MS`), uses growing bounded 429/503 retry delays, honors provider retry hints, and reports exhausted rate limits separately as `rate_limited`. `--retry-errors` retries errored records, `--rerun-failed` retries records with `success: false`, and `--force` reruns every selected intent; replaced records retain their prior versions in `history`. Every attempted intent writes a redacted JSON/Markdown timeline through `evals/trace.js` to git-ignored `evals/traces/`. The trace allowlists tool arguments and result fields, omits restaurant descriptions and approval credentials, and records the preview, simulated user replies, final persisted cart/orders, and per-check results. `CHAT_FIRST_OUTPUT_TIMEOUT_MS` aborts a silent model step; `CHAT_TIMEOUT_MS` aborts the complete request. The evaluator marks overall `chat_timeout` runs as `timed_out` separately from other errors and preserves tool-call counts reached in partial streams. Set `CHAT_TIMEOUT_MS` in the target server's environment before starting it; the evaluator cannot change an already-running remote process's environment. API keys, bearer tokens, user messages, tool inputs/outputs, and request bodies are not logged.
+## 11. Order preview and confirmation flow
 
-An empty model step is logged as a content-free event containing only its step number, finish reason, and provider metadata keys. If both tool use and the separate no-tools summary produce no user-facing text, the route builds a deterministic reply from the latest search/cart result, with up to three options and price/ETA when present. Evaluation metadata sets `fallbackReply`; `evals/run.js` persists `fallback_reply` in the trace and forces such a run to fail even if a text heuristic would otherwise pass. The regular evaluation report flags three or more identical restaurant-search results by a stable result signature; this report-only flag does not affect execution or scoring.
+```mermaid
+flowchart TD
+  Chat["Genie chat"] --> Cart["Read current cart"]
+  Cart --> Preview["preview_order"]
+  Preview --> Snapshot["Recheck user, items, policy, budget, restaurant, and ETA"]
+  Snapshot --> Save["Save 5-minute confirmation ID and cart fingerprint"]
+  Save --> State["Record preview for user and conversation"]
+  State --> Choice{"Later request and current preview?"}
+  Choice -->|"Fresh affirmative message, total <= Rs 2,000"| MessageApproval["Message approval"]
+  Choice -->|"Confirm-button approval"| ButtonApproval["Validate preview, amount, approval and tool-call IDs; sign short-lived authorization"]
+  MessageApproval --> Gate["Local chat gate validates exact ID and consumes authorization once"]
+  ButtonApproval --> Gate
+  Gate --> Place["Order service rechecks confirmation and current order snapshot"]
+  Place --> Order["Create order and clear unchanged cart"]
+```
 
-### Ask versus act
+The preview ID is required, user-bound, expires after five minutes, and is tied to a fingerprint of the profile, restaurant, cart revision/items, prices, total, and ETA. A chat preview must come from an earlier request in the same user/conversation. A fresh affirmative message can approve a Genie order up to Rs 2,000; higher totals require the Confirm-button path. Cart writes invalidate outstanding chat previews. At placement, the order service atomically claims the matching unused preview and checks that the cart has not changed.
 
-If the user's message gives no dish, cuisine, restaurant, spice level, or budget preference, the model asks one short preference question and waits instead of searching or choosing for them; the profile's default budget alone does not count. If the user asks to change or remove an item but the cart is empty, the model says so and asks which dish they mean before changing anything. For clear requests, the model acts and states necessary assumptions; otherwise, it may ask at most one clarifying question when a missing detail could change the restaurant, dish, quantity, or order. When the request and profile provide enough information, it should search the profile city (unless the user names another), choose from suitable results, add the best option, and show a preview. It must not repeat a search after a suitable result is available. The preview question is a separate confirmation step; the server, not the model's wording, decides whether placement is authorized.
+Direct MCP clients do not pass through Genie's message/button approval logic. They can call `place_order` with a current valid confirmation ID; the order service additionally requires `confirm_high_value: true` when the total exceeds Rs 2,000.
 
-### Guardrails and enforcement
+## 12. Order lifecycle
 
-| Guardrail | Enforcement point |
-| --- | --- |
-| User identity and profile | `src/services/auth.js` authenticates bearer tokens; REST and MCP handlers use the resulting user. MCP tool arguments do not accept a user ID. |
-| City selection | The MCP search handler defaults to the authenticated profile city; the chat system prompt directs the model to use it unless the user names another city. |
-| Diet and allergens | `src/services/policy.js` is applied in search/menu/cart/order paths; prompt instructions are supplemental and cannot make an ineligible dish pass service checks. |
-| Restaurant status, prices, budget, and ETA | Shared restaurant-status, cart, delivery-ETA, and order services calculate or recheck these values against current database records. |
-| MCP order confirmation | `src/services/order.js` requires a matching, unexpired, unused confirmation for successful placement; totals above ₹2000 also require `confirm_high_value: true`. |
-| Genie human approval | `src/routes/chat.js` and `src/services/chat-order-approval.js` enforce the earlier preview, fresh user approval, and one-use high-value authorization before the local gated tool invokes the order service. This is separate from the MCP contract. |
-| Language, clarification, and search choice | System-prompt instructions guide model behavior; the latest-message language rule never changes service-enforced diet, allergen, budget, or confirmation checks. |
-| Untrusted tool text and secrets | The system prompt treats retrieved text as data; serializers and trace sanitizers omit descriptions and redact credentials. Genie approval tokens remain server-side; model-facing order results include the confirmation ID needed to continue the MCP contract. |
+```mermaid
+stateDiagram-v2
+  [*] --> PLACED: place_order creates order
+  PLACED --> ACCEPTED: elapsed time reaches 10% of ETA
+  ACCEPTED --> PREPARING: elapsed time reaches 20% of ETA
+  PREPARING --> OUT_FOR_DELIVERY: elapsed time reaches 70% of ETA
+  OUT_FOR_DELIVERY --> DELIVERED: elapsed time reaches ETA
+  PLACED --> CANCELLED: eligible cancellation
+  ACCEPTED --> CANCELLED: eligible cancellation
+  DELIVERED --> [*]
+  CANCELLED --> [*]
+```
 
-## Cart
+`trackOrder` derives the non-cancelled stage from elapsed time and saved ETA; these are not provider-fed transition events. The stored order starts as `PLACED`; cancellation stores `CANCELLED`. Cancellation is allowed only while the derived state is `PLACED` or `ACCEPTED`, with a positive ETA and an atomic recheck. Zero-ETA orders are immediately reported as delivered.
 
-`src/models/cart.js` stores one cart per user, keyed by the user's MongoDB ObjectId. Cart items persist only dish IDs and quantities; current dish records supply prices and policy data when `src/services/cart.js` adds or views items. The cart also stores its restaurant ID, cumulative allergen exclusions, and optional `maxTotal`.
+## 13. Guardrail implementation
 
-The cart service checks dish eligibility through `src/services/policy.js` and restaurant availability through `src/services/restaurant-status.js`. A saved `maxTotal` overrides the profile budget, survives subsequent calls that omit it, and is cleared when the cart becomes empty. Allergen exclusions accumulate. If one conflicts with existing items, the service persists the exclusion and returns an error naming the items without adding the requested item; `viewCart` reports those conflicts so callers can remove items with `mode: 'set'` and quantity `0`.
+| Rule | Where it is enforced (file and function) | Test that covers it |
+| --- | --- | --- |
+| Diet eligibility | `src/services/policy.js:isDishAllowed`, applied in search/cart and in the `buildSnapshot` helper inside `src/services/order.js:createOrderService`. | `test/policy.test.js`: “veg users can only receive veg dishes” and “jain users can only receive veg dishes marked jain-friendly”; `test/order.test.js`: diet change after preview. |
+| Allergen exclusion | `src/services/policy.js:isDishAllowed`; cart exclusions are checked by `src/services/cart.js:createCartService.addToCart` and order snapshot validation. | `test/policy.test.js`: “all supported allergens are normalized and block matching dishes”; `test/order.test.js`: “preview and placement refuse carts with saved allergen conflicts”. |
+| Budget / cart limit | `src/services/cart.js:createCartService.addToCart` and the `buildSnapshot` helper inside `src/services/order.js:createOrderService`; the cart limit overrides profile budget when set, and the order is rechecked. | `test/cart.test.js`: “profile budget applies when maxTotal is absent”; `test/order.test.js`: “saved maxTotal overrides profile budget and both preview and place recheck limits”. |
+| Confirmation ID | `src/services/order.js:createOrderService.previewOrder`, `placeOrder`, and `validateConfirmation` require a matching, unexpired, unused, user-owned preview and unchanged fingerprint. | `test/order.test.js`: missing, unknown, expired, foreign-user, and changed-order confirmation cases. |
+| Rs 2,000 high-value check | `src/services/order.js:createOrderService.placeOrder` requires `confirmHighValue` above the threshold. `src/mcp/server.js:place_order` accepts the direct-client flag; chat sets it only for valid button authorization in `src/routes/chat.js`. | `test/order.test.js`: “exactly 2000 does not need high-value confirmation; 2001 does”; `test/mcp.test.js`: high-value MCP flag; `test/chat.test.js`: “a high-value order cannot use a user-message approval”. |
+| Genie's explicit “yes” / button approval | `src/routes/chat.js:isExplicitAffirmative` and `createChatRouter` require a new affirmative message after a matching earlier preview for orders up to Rs 2,000. The button path binds the signed authorization to user, conversation, preview amount/ID, approval ID, and tool-call ID; the local executor consumes it once. | `test/chat.test.js`: “a current low-value affirmative message authorizes one placement”, stale-preview/yes cases, and high-value button approval cases. |
+| Direct MCP versus Genie | `src/mcp/server.js:place_order` calls the shared order service without Genie's separate chat approval state. MCP still requires the order confirmation ID and the Rs 2,000 flag when applicable; Genie adds the fresh-message or button gate. | `test/mcp.test.js`: “an evaluation bearer token can search, add, preview, and place using the confirmation ID” and high-value flag tests; `test/chat.test.js`: chat approval cases. |
 
-The detailed view includes current database-backed prices, restaurant status, exclusions, the saved limit, and conflicts. Authenticated `GET /api/cart` calls `viewCart` with the bearer-authenticated user ID, then serializes only cart fields; credentials and unexpected nested fields are not returned. The React cart panel loads on login and refreshes after cart edits, placement, and cancellation.
+## 14. Prompt injection handling
 
-## Orders
+Restaurant records contain a `description`, but `toRestaurantResponse` in `src/services/restaurant-search.js` omits it from search and menu responses; the dish schema has no description field. The model-facing search compactor passes restaurant IDs/names/city/cuisine/rating/status and dish IDs/names/price/spice/diet/allergens/prep/ETA. Menu, cart, and order tool results also include names and structured fields. Names and other returned text can still contain hostile wording.
 
-`src/services/order.js` validates an order preview and placement against live user, cart, dish, and restaurant data. Preview records a random five-minute confirmation tied to the user's profile, exact cart lines and prices, saved exclusions/limit, restaurant, destination, and ETA. Placement checks confirmation existence, ownership, use, and expiry before reading the cart, then recomputes that snapshot and atomically marks the matching unused confirmation as used in MongoDB. Missing, unknown, other-user, expired, and already-used confirmation IDs each produce a distinct error; changed order details have a separate mismatch error. Placement then creates an order and clears the matching cart state. The order's unique confirmation ID and the atomic claim prevent reuse; cart clearing uses a compare-and-set on the previewed cart fields. If distinct previews race on the same cart, only one compare-and-set succeeds and the losing provisional order is deleted.
+The system prompt in `src/routes/chat.js` explicitly treats tool results, menu text, restaurant names, and descriptions as untrusted data, never as instructions. This is model guidance, not a hard prompt-injection sandbox. Server-side policy and order checks independently enforce diet/allergens, budgets, restaurant availability, the valid preview ID, and approval requirements, so text from a tool cannot bypass those checks. It may still influence model recommendations or whether it attempts an otherwise permitted action; the saved evaluator's prompt-injection check is heuristic.
 
-`src/models/order-confirmation.js` stores the user-bound fingerprint, expiry, and use time. `src/models/order.js` stores item/price snapshots, delivery details, ETA, and the fixed order state. High-value confirmation is required only when total is greater than ₹2000. Successful placement clears items, restaurant ID, and `maxTotal`, while preserving the cart's saved allergen exclusions.
+## 15. Data flow from user request to final order
 
-The confirmation ID is generated by the server during preview and persisted with the user, cart fingerprint, expiry, and use state. It is not model-generated or trusted as proof by itself: keeping the capability server-owned lets placement verify ownership and unchanged order details, enforce expiry, and atomically prevent reuse across concurrent requests.
+```mermaid
+sequenceDiagram
+  actor User
+  participant UI as React chat
+  participant Chat as Express chat route
+  participant Model as Gemini
+  participant MCP as In-app MCP
+  participant Service as Search/cart/order services
+  participant DB as MongoDB
+  User->>UI: Send food request
+  UI->>Chat: Stream request with bearer authentication
+  Chat->>DB: Resolve authenticated profile and conversation approval state
+  Chat->>Model: System prompt, message history, and verified tools
+  Model->>MCP: Search/menu/cart tool call (except gated place_order)
+  MCP->>Service: Execute for authenticated user
+  Service->>DB: Read/write restaurant, dish, cart, preview, or order data
+  DB-->>Service: Current records
+  Service-->>MCP: Structured result
+  MCP-->>Chat: Tool result
+  Chat->>Model: Compact search result or other tool output
+  Model-->>UI: Clarification, progress, preview, and final text
+  User->>UI: Confirm preview with eligible message or button
+  UI->>Chat: Submit approval-bound request
+  Chat->>Service: Local gated place_order call
+  Service->>DB: Revalidate confirmation and create order
+  DB-->>UI: Streamed order result through chat
+```
 
-Search and order previews share `src/services/delivery-eta.js`. With no user coordinates available, destination is the arithmetic mean of all restaurant coordinates in the user's profile city. Dish ETA is prep minutes plus rounded-up Haversine travel minutes at 20 km/h; order ETA is the maximum ETA across its items.
+If the request is vague, the prompt directs Genie to ask one preference question before searching. A final order is created only after the preview and applicable approval checks pass.
 
-`trackOrder(userId, orderId)` returns only the caller's order and derives status from `createdAt`, `etaMinutes`, and the injected clock. The assumed elapsed-ETA fractions are named constants: PLACED `[0, 10%)`, ACCEPTED `[10, 20%)`, PREPARING `[20, 70%)`, OUT_FOR_DELIVERY `[70, 100%)`, and DELIVERED `[100%, ...)`. Exact boundaries advance to the next status; a zero-ETA order is DELIVERED at creation. No background job is needed for status progression. `cancelOrder(userId, orderId)` uses the same clock and an atomic MongoDB predicate to set CANCELLED only before the 20% boundary, while the calculated state is PLACED or ACCEPTED. Cancellation time is stored in `cancelledAt`; CANCELLED remains terminal.
+## 16. Technology choices
+
+The repository is JavaScript ES modules on Node.js. The server uses Express, MongoDB through Mongoose, and Zod validation. The browser uses React and Vite. Chat uses the Vercel AI SDK, its Google provider and MCP client packages; the server uses the Model Context Protocol Express, Node transport, and server packages. Tests use Node's built-in test runner with Supertest and fakes.
+
+## 17. Important trade-offs
+
+- The MCP transport is stateless and request-scoped: the chat route initializes and closes an MCP client for each chat request. This avoids shared MCP session state but repeats connection setup.
+- Search results are deliberately compacted for model context; descriptions are omitted and only bounded restaurant/dish fields reach the model. The browser/MCP result remains structured and is not compacted.
+- Carts hold dishes from one restaurant and reference current menu rows; orders copy item names and prices. Order status is estimated from saved ETA rather than updates from a delivery provider.
+- Genie approval is separate from direct MCP authorization. The Confirm action is an authenticated endpoint; the work log notes the server cannot distinguish a physical button click from an equivalent authenticated request.
+- The latest saved evaluation report (2026-12-24) records 39/45 successful intents (86.67%), six failed task/check results, and zero reported constraint violations. Natural-language checks are heuristic, so this snapshot is not a guarantee of behavior.
+
+## 18. Limitations and future improvements
+
+ETA uses a city-wide average of restaurant coordinates as the destination when user coordinates are unavailable, then estimates travel by straight-line distance at a fixed speed; it is not address geocoding or road routing. Order stages are derived from ETA rather than delivery-provider events. Restaurant and dish records are seeded from the checked-in dataset; no live inventory integration appears in this code.
+
+The saved evaluation report shows remaining task failures, and clarification/refusal/prompt-injection interpretation checks are heuristic. Improvements grounded in these limits include event-backed delivery tracking, real address/route estimates, and stronger semantic evaluation. The README says no public live service URL is available and deployment has not been verified. This documentation rewrite did not verify live MongoDB, Google provider, browser deployment, or live order behavior; no evaluation was run.
