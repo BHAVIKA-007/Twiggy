@@ -3,3 +3,4 @@ node_modules/
 WORKLOG.md
 /web/dist/
 /evals/traces/
+/evals/replay/

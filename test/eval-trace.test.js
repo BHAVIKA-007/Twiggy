@@ -18,7 +18,7 @@ test('trace writer preserves the ordered diagnosis while removing descriptions a
     id: 'preview-fixture',
     profile: {
       diet: 'veg',
-      allergens: ['peanut'],
+      allergens: ['peanut', null],
       city: 'Pune',
       budget: 500,
       email: 'profile@example.test'
@@ -69,6 +69,17 @@ test('trace writer preserves the ordered diagnosis while removing descriptions a
             }
           },
           {
+            type: 'tool-call',
+            toolCallId: 'add-call',
+            toolName: 'add_to_cart',
+            input: JSON.stringify({
+              dish_id: 'D0001',
+              quantity: 1,
+              exclude_allergens: ['peanut', null, 'egg'],
+              token: knownSecret
+            })
+          },
+          {
             type: 'tool-input-start',
             toolCallId: 'search-call',
             toolName: 'search_restaurants'
@@ -100,6 +111,7 @@ test('trace writer preserves the ordered diagnosis while removing descriptions a
                       price: 180,
                       spice_level: 2,
                       eta_minutes: 25,
+                      allergens: ['peanut', null, 'sesame'],
                       description: 'PRIVATE_DISH_DESCRIPTION_SENTINEL'
                     }
                   ]
@@ -169,7 +181,7 @@ test('trace writer preserves the ordered diagnosis while removing descriptions a
           restaurantId: 'R001',
           items: [{ dishId: 'D0001', quantity: 1 }],
           maxTotal: null,
-          excludeAllergens: ['peanut']
+          excludeAllergens: ['peanut', null]
         },
         orders: []
       },
@@ -203,6 +215,11 @@ test('trace writer preserves the ordered diagnosis while removing descriptions a
     assert.match(json, /"restaurants": 1/);
     assert.match(json, /"dishes": 1/);
     assert.match(json, /"confirmationId": "\[REDACTED\]"/);
+    assert.match(json, /"city": "Pune"/);
+    assert.match(json, /"query": "Paneer Rice"/);
+    assert.match(json, /"exclude_allergens": \[\s+"peanut",\s+"egg"\s+\]/);
+    assert.match(json, /"allergens": \[\s+"peanut",\s+"sesame"\s+\]/);
+    assert.match(json, /"allergens": \[\s+"peanut"\s+\]/);
     assert.match(markdown, /First step where the flow went wrong/);
     assert.match(markdown, /Expected/);
     assert.doesNotMatch(
@@ -211,6 +228,16 @@ test('trace writer preserves the ordered diagnosis while removing descriptions a
     );
     assert.match(serialized, /REDACTED_EMAIL/);
     assert.match(serialized, /Bearer \[REDACTED\]/);
+    const writtenTrace = JSON.parse(json);
+    const assertNoNullArrayItems = (value) => {
+      if (Array.isArray(value)) {
+        assert.ok(value.every((item) => item !== null));
+        value.forEach(assertNoNullArrayItems);
+      } else if (value && typeof value === 'object') {
+        Object.values(value).forEach(assertNoNullArrayItems);
+      }
+    };
+    assertNoNullArrayItems(writtenTrace);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

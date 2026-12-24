@@ -440,6 +440,150 @@ test('summary lists failed checks and their method for every failed intent', () 
   );
 });
 
+test('summary flags only three or more identical restaurant-search results', () => {
+  const repeated = (signature) => ({
+    name: 'search_restaurants',
+    resultSignature: signature
+  });
+  const results = [
+    {
+      id: 21,
+      status: 'completed',
+      success: false,
+      toolTrace: [repeated('same'), repeated('same'), repeated('same')],
+      checks: [],
+      violations: []
+    },
+    {
+      id: 22,
+      status: 'completed',
+      success: false,
+      toolTrace: [repeated('same'), repeated('same')],
+      checks: [],
+      violations: []
+    }
+  ];
+  const markdown = formatSummaryMarkdown({
+    generatedAt: '2026-12-24T00:00:00.000Z',
+    summary: summarizeResults(results),
+    results
+  });
+
+  assert.match(markdown, /## Repeated identical search results/);
+  const repetitionSection = markdown.split('## Repeated identical search results')[1];
+  assert.match(repetitionSection, /\| 21 \| 3 \|/);
+  assert.doesNotMatch(repetitionSection, /\| 22 \|/);
+});
+
+test('evaluator never scores a deterministic fallback reply as model success', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'twiggy-eval-fallback-'));
+  try {
+    const report = await runEvaluation({
+      intents: [
+        {
+          id: 93,
+          profile: { diet: 'veg', allergens: [], city: 'Pune' },
+          text: 'Find me an option.',
+          expect: { asks_clarifying_question: true }
+        }
+      ],
+      baseUrl: 'http://fixture.test',
+      resultsPath: join(directory, 'results.json'),
+      summaryPath: join(directory, 'summary.md'),
+      tracesPath: join(directory, 'traces'),
+      database: validDatabase(),
+      fetchImpl: async (url) =>
+        String(url).endsWith('/api/eval/token')
+          ? Response.json({ token: 'fixture-eval-token' })
+          : sseMessage(
+              'Which dish would you like to order?',
+              'assistant-fallback',
+              { ...usage(), fallbackReply: true }
+            ),
+      requestIntervalMs: 0,
+      intentDelayMs: 0,
+      delayFn: async () => {}
+    });
+    const result = report.results[0];
+    const trace = JSON.parse(
+      await readFile(join(directory, 'traces', 'intent-93.json'), 'utf8')
+    );
+
+    assert.equal(result.fallback_reply, true);
+    assert.equal(result.success, false);
+    assert.equal(trace.fallback_reply, true);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('runner opts into replay diagnostics and retains their final-step data', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'twiggy-eval-replay-'));
+  const requests = [];
+  try {
+    const report = await runEvaluation({
+      intents: [
+        {
+          id: 94,
+          profile: { diet: 'veg', allergens: [], city: 'Pune' },
+          text: 'Find dinner.',
+          expect: { asks_clarifying_question: true }
+        }
+      ],
+      baseUrl: 'http://fixture.test',
+      resultsPath: join(directory, 'results.json'),
+      summaryPath: join(directory, 'summary.md'),
+      tracesPath: join(directory, 'traces'),
+      replayMetricsRequested: true,
+      database: validDatabase(),
+      fetchImpl: async (url, init) => {
+        requests.push({ url: String(url), headers: init.headers });
+        if (String(url).endsWith('/api/eval/token')) {
+          return Response.json({ token: 'fixture-eval-token' });
+        }
+        return sseChunks([
+          { type: 'start', messageId: 'assistant-replay' },
+          { type: 'text-start', id: 'text-replay' },
+          {
+            type: 'text-delta',
+            id: 'text-replay',
+            delta: 'Which dish would you like?'
+          },
+          { type: 'text-end', id: 'text-replay' },
+          {
+            type: 'finish',
+            finishReason: 'stop',
+            messageMetadata: {
+              twiggyEval: usage(),
+              twiggyReplay: {
+                steps: [{ stepNumber: 1, rawProviderFinishReason: 'STOP' }],
+                finalStepMessages: [{ role: 'user', parts: [{ text: 'Find dinner.' }] }]
+              }
+            }
+          }
+        ]);
+      },
+      requestIntervalMs: 0,
+      intentDelayMs: 0,
+      delayFn: async () => {}
+    });
+
+    assert.equal(
+      requests.find(({ url }) => url.endsWith('/api/chat')).headers[
+        'x-twiggy-replay-metrics'
+      ],
+      '1'
+    );
+    assert.equal(report.results[0].replay.steps[0].rawProviderFinishReason, 'STOP');
+    assert.equal(
+      report.results[0].replay.finalStepMessages[0].parts[0].text,
+      'Find dinner.'
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('runner retries HTTP 429 and 503, answers one clarification, and persists reports', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'twiggy-eval-'));
   const resultsPath = join(directory, 'results.json');
@@ -643,7 +787,8 @@ test('runner persists ordered tool traces and a redacted final assistant reply',
             min_spice: 2
           }
         },
-        resultCount: 2
+        resultCount: 2,
+        resultSignature: 'fa03f24cc8325dd1f22ea0fae6264dceca31bc07062947909bd797deee1e9b9a'
       },
       {
         name: 'get_menu',

@@ -114,10 +114,10 @@ function sanitizeArgumentValue(key, value, secrets) {
   if (key === 'confirmation_id') return '[REDACTED]';
   if (typeof value === 'string') return sanitizeTraceText(value, secrets);
   if (Array.isArray(value)) {
-    return value.map((item) =>
+    return value.filter((item) => item !== null && item !== undefined).map((item) =>
       typeof item === 'string'
         ? sanitizeTraceText(item, secrets)
-        : typeof item === 'number' || typeof item === 'boolean' || item === null
+        : typeof item === 'number' || typeof item === 'boolean'
           ? item
           : '[REDACTED]'
     );
@@ -130,6 +130,14 @@ function sanitizeArgumentValue(key, value, secrets) {
 }
 
 export function sanitizeToolArguments(toolName, input, secrets = []) {
+  if (typeof input === 'string') {
+    try {
+      input = JSON.parse(input);
+    } catch (error) {
+      if (error instanceof SyntaxError) return {};
+      throw error;
+    }
+  }
   if (!isRecord(input)) return {};
   const allowedFields = SAFE_TOOL_ARGUMENTS[toolName] || [];
   return Object.fromEntries(
@@ -148,7 +156,7 @@ function unwrapStructuredContent(value) {
 }
 
 function sanitizeOutputValue(value, secrets, depth = 0) {
-  if (depth > 5) return null;
+  if (depth > 8) return null;
   if (typeof value === 'string') return sanitizeTraceText(value, secrets);
   if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
     return value;
@@ -156,7 +164,8 @@ function sanitizeOutputValue(value, secrets, depth = 0) {
   if (Array.isArray(value)) {
     return value
       .slice(0, 30)
-      .map((item) => sanitizeOutputValue(item, secrets, depth + 1));
+      .map((item) => sanitizeOutputValue(item, secrets, depth + 1))
+      .filter((item) => item !== null && item !== undefined);
   }
   if (!isRecord(value)) return null;
   const output = {};
@@ -203,7 +212,9 @@ function sanitizeProfile(profile, secrets) {
   return {
     diet: sanitizeTraceText(profile?.diet, secrets),
     allergens: Array.isArray(profile?.allergens)
-      ? profile.allergens.map((allergen) => sanitizeTraceText(allergen, secrets))
+      ? profile.allergens
+          .filter((allergen) => allergen !== null && allergen !== undefined)
+          .map((allergen) => sanitizeTraceText(allergen, secrets))
       : [],
     city: sanitizeTraceText(profile?.city, secrets),
     budget: Number.isFinite(profile?.budget) ? profile.budget : 500
@@ -239,12 +250,15 @@ export function createIntentTrace(intent, secrets = []) {
     simulatedReplies: [],
     finalState: null,
     checks: [],
-    firstWrongStep: null
+    firstWrongStep: null,
+    fallback_reply: false
   };
 }
 
 function pushTimeline(trace, entry) {
-  trace.timeline.push({ step: trace.timeline.length + 1, ...entry });
+  const timelineEntry = { step: trace.timeline.length + 1, ...entry };
+  trace.timeline.push(timelineEntry);
+  return timelineEntry;
 }
 
 export function appendTraceUserMessage(trace, text, kind, secrets = []) {
@@ -274,8 +288,7 @@ export function appendTraceResponse(trace, response, secrets = []) {
         tool: toolName || 'unknown',
         arguments: {}
       };
-      pushTimeline(trace, event);
-      callById.set(key, event);
+      callById.set(key, pushTimeline(trace, event));
     }
     return callById.get(key);
   }
@@ -284,16 +297,14 @@ export function appendTraceResponse(trace, response, secrets = []) {
     if (chunk?.type === 'text-start') {
       const id = chunk.id || `text-${trace.timeline.length}`;
       const event = { type: 'assistant_text', text: '' };
-      pushTimeline(trace, event);
-      textById.set(id, event);
+      textById.set(id, pushTimeline(trace, event));
       continue;
     }
     if (chunk?.type === 'text-delta') {
       const id = chunk.id || `text-${trace.timeline.length}`;
       let event = textById.get(id);
       if (!event) {
-        event = { type: 'assistant_text', text: '' };
-        pushTimeline(trace, event);
+        event = pushTimeline(trace, { type: 'assistant_text', text: '' });
         textById.set(id, event);
       }
       event.text += typeof chunk.delta === 'string' ? chunk.delta : '';
@@ -393,10 +404,30 @@ export function appendTraceResponse(trace, response, secrets = []) {
                 : Number.isSafeInteger(metadata.agentMaxSteps)
                   ? metadata.agentMaxSteps
                   : null,
-              stepLimitReached: metadata.stepLimitReached === true
+              stepLimitReached: metadata.stepLimitReached === true,
+              fallback_reply: metadata.fallbackReply === true
             }
           : {})
       });
+      if (metadata?.fallbackReply === true) trace.fallback_reply = true;
+    }
+  }
+
+  for (const part of response?.message?.parts || []) {
+    const toolName =
+      part?.type === 'dynamic-tool'
+        ? part.toolName
+        : typeof part?.type === 'string' && part.type.startsWith('tool-')
+          ? part.type.slice(5)
+          : null;
+    if (!toolName) continue;
+    const call = getCall(part.toolCallId, toolName);
+    if (Object.keys(call.arguments).length === 0) {
+      call.arguments = sanitizeToolArguments(
+        toolName,
+        part.input ?? part.args,
+        knownSecrets
+      );
     }
   }
 
@@ -477,9 +508,9 @@ export function setTraceFinalState(trace, { cart, orders }, secrets = []) {
             quantity: item.quantity
           })),
           maxTotal: cart.maxTotal ?? null,
-          excludeAllergens: (cart.excludeAllergens || []).map((allergen) =>
-            sanitizeTraceText(allergen, secrets)
-          )
+          excludeAllergens: (cart.excludeAllergens || [])
+            .filter((allergen) => allergen !== null && allergen !== undefined)
+            .map((allergen) => sanitizeTraceText(allergen, secrets))
         }
       : null,
     orders: (orders || []).map((order) => ({

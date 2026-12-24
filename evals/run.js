@@ -405,6 +405,36 @@ export function formatSummaryMarkdown(report) {
     }
   }
 
+  const repeatedSearches = report.results
+    .map((result) => {
+      const counts = new Map();
+      for (const entry of result.toolTrace || []) {
+        if (
+          entry.name === 'search_restaurants' &&
+          typeof entry.resultSignature === 'string'
+        ) {
+          counts.set(
+            entry.resultSignature,
+            (counts.get(entry.resultSignature) || 0) + 1
+          );
+        }
+      }
+      return { id: result.id, count: Math.max(0, ...counts.values()) };
+    })
+    .filter((entry) => entry.count >= 3);
+  if (repeatedSearches.length > 0) {
+    rows.push(
+      '',
+      '## Repeated identical search results',
+      '',
+      '| ID | Identical search result calls |',
+      '| ---: | ---: |',
+      ...repeatedSearches.map(
+        ({ id, count }) => `| ${id} | ${count} |`
+      )
+    );
+  }
+
   rows.push(
     '',
     'Checks are tagged `automatic` when sourced from persisted orders, confirmations, tool outputs, and `src/services/policy.js`; natural-language refusal, clarification, and prompt-injection interpretation checks are heuristic. The failed-check table lists each failed check and its method.',
@@ -605,13 +635,15 @@ async function parseChatStream(response) {
 
   const outputStarted = chunks.some(isModelOutputChunk);
   const usage = lastMessage?.metadata?.twiggyEval;
+  const replay = lastMessage?.metadata?.twiggyReplay;
   return {
     message: lastMessage,
     chunks,
     errorText,
     streamError,
     outputStarted,
-    usage: isRecord(usage) ? usage : null
+    usage: isRecord(usage) ? usage : null,
+    replay: isRecord(replay) ? replay : null
   };
 }
 
@@ -724,7 +756,17 @@ function recordToolTrace(chunks, message, trace, traceByCallId) {
     if (entry && errorText) entry.error = errorText;
     if (entry?.name === 'search_restaurants') {
       if (isRecord(input)) entry.arguments = getSafeSearchArguments(input);
-      if (hasOutput) entry.resultCount = getSearchResultCount(output);
+      if (hasOutput) {
+        entry.resultCount = getSearchResultCount(output);
+        const searchResult = isRecord(output?.structuredContent)
+          ? output.structuredContent
+          : output;
+        if (searchResult !== undefined) {
+          entry.resultSignature = createHash('sha256')
+            .update(JSON.stringify(searchResult))
+            .digest('hex');
+        }
+      }
     }
   }
 
@@ -1031,7 +1073,8 @@ async function requestChat({
   delayFn,
   maxRetries,
   rateLimitRetries,
-  httpTimeoutMs
+  httpTimeoutMs,
+  replayMetricsRequested = false
 }) {
   let activeLatencyMs = 0;
   let providerRetriesUsed = 0;
@@ -1046,7 +1089,10 @@ async function requestChat({
         headers: {
           Authorization: `Bearer ${token}`,
           'content-type': 'application/json',
-          'x-twiggy-eval-metrics': '1'
+          'x-twiggy-eval-metrics': '1',
+          ...(replayMetricsRequested
+            ? { 'x-twiggy-replay-metrics': '1' }
+            : {})
         },
         body: JSON.stringify({
           id: conversationId,
@@ -1349,6 +1395,9 @@ async function runOneIntent(intent, context) {
   let userId;
   let token;
   let finalAssistantReply = '';
+  let fallbackReply = false;
+  const replaySteps = [];
+  let finalStepMessages = [];
   let chatLatencyMs = 0;
   let clarificationAnswered = false;
   let confirmationAnswered = false;
@@ -1377,6 +1426,13 @@ async function runOneIntent(intent, context) {
       pendingOrderApprovalToken = undefined;
       chatLatencyMs += response.latencyMs || 0;
       if (response.usage) mergeUsage(usageRecords, response.usage);
+      if (response.usage?.fallbackReply === true) fallbackReply = true;
+      if (response.replay) {
+        replaySteps.push(...(response.replay.steps || []));
+        if (Array.isArray(response.replay.finalStepMessages)) {
+          finalStepMessages = response.replay.finalStepMessages;
+        }
+      }
       for (const secret of appendTraceResponse(
         trace,
         response,
@@ -1525,6 +1581,7 @@ async function runOneIntent(intent, context) {
     [...sensitiveValues]
   );
   trace.checks = traceChecks;
+  trace.fallback_reply = fallbackReply;
   setTraceFinalState(
     trace,
     {
@@ -1566,7 +1623,19 @@ async function runOneIntent(intent, context) {
       .update(JSON.stringify(intent))
       .digest('hex'),
     status,
-    success: status === 'completed' ? Boolean(score?.success) : null,
+    success:
+      status === 'completed'
+        ? !fallbackReply && Boolean(score?.success)
+        : null,
+    ...(fallbackReply ? { fallback_reply: true } : {}),
+    ...(context.replayMetricsRequested
+      ? {
+          replay: {
+            steps: replaySteps,
+            finalStepMessages
+          }
+        }
+      : {}),
     ...(errorCategory ? { errorCategory } : {}),
     ...(errorDetails ? { errorDetails } : {}),
     toolTrace: toolTrace.map((entry) => ({
@@ -1577,7 +1646,10 @@ async function runOneIntent(intent, context) {
       ...(entry.name === 'search_restaurants'
         ? {
             arguments: entry.arguments,
-            resultCount: entry.resultCount
+            resultCount: entry.resultCount,
+            ...(entry.resultSignature
+              ? { resultSignature: entry.resultSignature }
+              : {})
           }
         : {})
     })),
@@ -1631,6 +1703,7 @@ export async function runEvaluation({
   retryErrors = false,
   rerunFailed = false,
   force = false,
+  replayMetricsRequested = false,
   maxRetries = DEFAULT_HTTP_RETRIES,
   rateLimitRetries = DEFAULT_RATE_LIMIT_RETRIES,
   httpTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
@@ -1664,7 +1737,8 @@ export async function runEvaluation({
     rateLimitRetries,
     httpTimeoutMs,
     database,
-    billingTier
+    billingTier,
+    replayMetricsRequested
   };
 
   for (const intent of selectedIntents) {

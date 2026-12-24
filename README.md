@@ -22,6 +22,8 @@ When `NODE_ENV=development`, invalid chat requests return and log sanitized vali
 
 The primary model defaults to **Gemini 3.8 Flash** (`gemini-3.8-flash`), which supports function calling; override it with `GEMINI_MODEL`. Its published maximum context is 1,048,576 input tokens and 65,536 output tokens. Google lists free-tier input/output token pricing for this model; actual RPM/TPM/RPD quotas depend on the Google project/account and are shown in AI Studio rather than being a universal fixed quota. The fallback defaults to **Gemini 3.5 Flash-Lite** (`gemini-3.5-flash-lite`), which Google lists as supporting function calling and free-tier input/output. Override it with `GEMINI_FALLBACK_MODEL` if needed. Free-tier prompts may be used by Google to improve its products; review the model's current terms before sending sensitive information.
 
+If a model step ends without text or tool calls, the server logs only its step number, finish reason, and provider metadata keys. If tool use and the separate no-tools summary step both produce no user-facing text, chat sends a deterministic fallback from the latest search/cart result (up to three named options with prices and ETAs where available) and asks what to order. The evaluator marks that response as `fallback_reply` and always scores it as a model failure.
+
 Set `GOOGLE_GENERATIVE_AI_API_KEY` from Google AI Studio, or provide multiple comma-separated keys from separate accounts in `GOOGLE_GENERATIVE_AI_API_KEYS` (which takes precedence when non-empty), and set a persistent, random `CHAT_TOOL_APPROVAL_SECRET` of at least 32 bytes in the local `.env` and deployment environment. Keys are never logged. Generate a secret with:
 
 ```powershell
@@ -48,6 +50,17 @@ npm run eval -- -- --limit 25 --billing-tier free
 By default the runner evaluates the 40 English cases and the five cases in `evals/hinglish.json`. Use `--ids 1,2,3` to select intent IDs (Hinglish IDs are `hi-1` through `hi-5`), or `--limit N` to cap the selected set. It paces API requests and waits between intents for `EVAL_DELAY_MS` (default `8000` ms). HTTP 429/503 responses are retried with growing delays, honoring `Retry-After` headers and retry-delay hints when supplied. Streamed provider 429/503 errors are retried only when no model output or tool action has started, to avoid replaying cart/order mutations. Exhausted 429s are reported as `rate_limited`, separately from other errored intents. Use `--retry-errors` to rerun only intents with `errored` status, or `--rerun-failed` to rerun only saved records with `success: false`. `--force` reruns every selected intent and overrides both filters. A rerun replaces the current result and appends the prior result to that record's `history` array.
 
 The runner writes `evals/results.json`, `evals/summary.md`, and for each attempted intent `evals/traces/intent-<id>.json` plus a readable `.md` counterpart. Re-running resumes from the results file: completed results with the same intent content are skipped, while errored, timed-out, and changed intents are retried. Timed-out intents are reported separately as `timed out`, with the number of tool calls reached; timed-out and errored intents are excluded from task-success and latency percentiles. The summary includes task success rate, safety violations, average tool calls, p50/p95 summed chat-response latency (excluding deliberate pacing and token creation), token usage, and per-intent results. Trace files retain full user/assistant text and ordered tool events after redaction; tool arguments and results are allowlisted. Restaurant descriptions, credentials, approval/confirmation secrets, and email addresses are omitted or redacted. `/evals/traces/` is git-ignored.
+
+To capture provider request diagnostics for one intent, run:
+
+```powershell
+$env:EVAL_BASE_URL = 'http://localhost:3000'
+npm run eval:replay -- -- --id 17
+```
+
+Replay uses the same server and MongoDB-backed evaluation flow as the evaluator; it does not call Google directly. It writes ignored `evals/replay/intent-17.json` and `.md` files, replacing any previous replay for that ID. The JSON contains each AI SDK step's finish reason, raw provider finish reason, provider metadata keys and safety/block fields, warnings, usage, sanitized tool-call arguments, tool-result sizes, and character/approximate-token sizes for the system prompt, every message, and tool definitions. It also retains the final model step's message list after removing descriptions and redacting credentials, confirmation IDs, and email addresses. The system prompt's content is not stored; only its size is reported. The Markdown summary shows the intent and per-step diagnostics but not message contents; the final step's message list is only in the sanitized JSON. Set `EVAL_BASE_URL` to the intended running server because replay invokes its chat route and the server's configured model.
+
+The evaluation summary also flags an intent when at least three `search_restaurants` calls returned identical results. This is report-only diagnostics: it does not alter model behavior, search results, or scores.
 
 Run the local, read-only diagnosis against saved results, traces, and dataset JSON with:
 

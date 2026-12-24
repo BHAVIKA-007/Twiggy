@@ -72,14 +72,20 @@ function createCart(userId, items = []) {
   };
 }
 
-function createStream(chunks, finishReason = 'stop') {
+function createStream(
+  chunks,
+  finishReason = 'stop',
+  providerMetadata,
+  rawFinishReason
+) {
   return {
     stream: simulateReadableStream({
       chunks: [
         ...chunks,
         {
           type: 'finish',
-          finishReason: { unified: finishReason, raw: undefined },
+          finishReason: { unified: finishReason, raw: rawFinishReason },
+          ...(providerMetadata ? { providerMetadata } : {}),
           usage: {
             inputTokens: {
               total: 3,
@@ -443,6 +449,7 @@ test('evaluation requests receive model usage metadata from the fake model strea
     agentStepCount: 1,
     agentMaxSteps: 12,
     stepLimitReached: false,
+    fallbackReply: false,
     inputTokens: 3,
     outputTokens: 5,
     totalTokens: 8,
@@ -572,7 +579,7 @@ test('chat compacts search results only for the model and logs token counts', as
             spice_level: 2,
             eta_minutes: 25,
             veg_type: 'veg',
-            allergens: ['peanut'],
+            allergens: ['peanut', null],
             jain_friendly: false,
             prep_minutes: 20,
             rating: 4.2
@@ -712,7 +719,7 @@ test('model compaction leaves full search results in the streamed tool output', 
             spice_level: 2,
             eta_minutes: 25,
             veg_type: 'veg',
-            allergens: [],
+            allergens: ['peanut', null],
             jain_friendly: false,
             prep_minutes: 20,
             rating: 4.2
@@ -770,6 +777,15 @@ test('model compaction leaves full search results in the streamed tool output', 
 
   const response = await postChat(app, 'Find dishes');
   const modelToolContext = JSON.stringify(model.doStreamCalls[1].prompt);
+  const parsedModelToolContext = JSON.parse(modelToolContext);
+  const assertNoNullArrayItems = (value) => {
+    if (Array.isArray(value)) {
+      assert.ok(value.every((item) => item !== null));
+      value.forEach(assertNoNullArrayItems);
+    } else if (value && typeof value === 'object') {
+      Object.values(value).forEach(assertNoNullArrayItems);
+    }
+  };
 
   assert.equal(response.status, 200);
   assert.ok(
@@ -780,6 +796,8 @@ test('model compaction leaves full search results in the streamed tool output', 
   assert.match(response.text, /D003/);
   assert.match(modelToolContext, /First dish/);
   assert.match(modelToolContext, /Second dish/);
+  assert.match(modelToolContext, /peanut/);
+  assertNoNullArrayItems(parsedModelToolContext);
   assert.doesNotMatch(modelToolContext, /PRIVATE_DESCRIPTION_SENTINEL|D003|restaurant_id|prep_minutes|jain_friendly/);
 });
 
@@ -1656,9 +1674,200 @@ test('chat emits a text fallback when the final summary is empty', async (t) => 
 
   assert.equal(response.status, 200);
   assert.equal(model.doStreamCalls.length, 3);
-  assert.match(
-    response.text,
-    /I couldn't produce a summary of the results\. Please try again\./
+  assert.match(response.text, /Your latest cart result has no items/);
+});
+
+test('empty summaries fall back to the latest search options and mark the reply', async () => {
+  const searchOutput = {
+    restaurants: [
+      {
+        id: 'R001',
+        name: 'Pune Kitchen',
+        dishes: [
+          {
+            id: 'D0001',
+            name: 'Paneer Roll',
+            price: 180,
+            eta_minutes: 24,
+            spice_level: 1,
+            veg_type: 'veg',
+            allergens: ['peanut']
+          }
+        ]
+      }
+    ]
+  };
+  const toolNames = [
+    'add_to_cart',
+    'cancel_order',
+    'get_menu',
+    'place_order',
+    'preview_order',
+    'search_restaurants',
+    'track_order',
+    'view_cart'
+  ];
+  const tools = Object.fromEntries(
+    toolNames.map((name) => [
+      name,
+      {
+        description: `${name} tool`,
+        inputSchema: z.object({}).passthrough(),
+        execute: async () => (name === 'search_restaurants' ? searchOutput : {})
+      }
+    ])
+  );
+  const model = new MockLanguageModelV3({
+    doStream: [
+      createStream(
+        [toolCallChunk('search_restaurants', { query: 'Paneer Roll' })],
+        'tool-calls'
+      ),
+      createStream([])
+    ]
+  });
+  const app = createChatApp({
+    mcpUrl: 'http://fixture.test/mcp',
+    model,
+    createMcpClient: async () => ({
+      tools: async () => tools,
+      close: async () => {}
+    })
+  });
+  const response = await request(app)
+    .post('/api/chat')
+    .set('Authorization', `Bearer ${token}`)
+    .set('x-twiggy-eval-metrics', '1')
+    .send(uiChatRequest([userMessage('Find Paneer Roll')]));
+
+  assert.equal(response.status, 200);
+  assert.match(response.text, /Paneer Roll at Pune Kitchen - ₹180, ETA 24 min/);
+  assert.match(response.text, /Which would you like to order\?/);
+  const finish = response.text
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('data: ') && line !== 'data: [DONE]')
+    .map((line) => JSON.parse(line.slice(6)))
+    .find((event) => event.type === 'finish');
+  assert.equal(finish.messageMetadata.twiggyEval.fallbackReply, true);
+});
+
+test('empty model steps log only finish reason, metadata keys, and step number', async (t) => {
+  const mcpUrl = await startMcpServer(t);
+  const warnings = [];
+  const { logger } = failureLogger();
+  logger.warn = (...args) => warnings.push(args.join(' '));
+  const noTextChunks = (id) => [
+    { type: 'reasoning-start', id },
+    { type: 'reasoning-delta', id, delta: 'Not user-facing.' },
+    { type: 'reasoning-end', id }
+  ];
+  const model = new MockLanguageModelV3({
+    doStream: [
+      createStream(
+        noTextChunks('main-reasoning'),
+        'stop',
+        { google: { promptFeedback: { blockReason: 'SAFETY' } } },
+        'STOP'
+      ),
+      createStream(
+        noTextChunks('summary-reasoning'),
+        'stop',
+        { google: { promptFeedback: { blockReason: 'SAFETY' } } },
+        'STOP'
+      )
+    ]
+  });
+  const response = await postChat(createChatApp({ mcpUrl, model, logger }));
+
+  assert.equal(response.status, 200);
+  assert.match(response.text, /I couldn't retrieve any options/);
+  assert.ok(warnings.length >= 2);
+  for (const warning of warnings) {
+    assert.match(warning, /"event":"empty_model_step"/);
+    assert.match(warning, /"finishReason":"stop"/);
+    assert.match(warning, /"providerMetadataKeys":\{"google":\["promptFeedback"\]\}/);
+    assert.match(warning, /"stepNumber":1/);
+    assert.doesNotMatch(warning, /PRIVATE_USER_MESSAGE_SENTINEL|SAFETY/);
+  }
+});
+
+test('replay metrics include sanitized final provider messages and per-step diagnostics', async (t) => {
+  const mcpUrl = await startMcpServer(t);
+  const providerRequest = {
+    systemInstruction: {
+      parts: [{ text: 'Use profile data; api_key=PRIVATE_API_KEY email person@example.test' }]
+    },
+    contents: [
+      { role: 'user', parts: [{ text: 'Find dinner for me.' }] },
+      {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              name: 'place_order',
+              args: { confirmation_id: 'PRIVATE_CONFIRMATION' }
+            }
+          }
+        ]
+      }
+    ],
+    tools: [
+      {
+        functionDeclarations: [
+          {
+            name: 'search_restaurants',
+            description: 'PRIVATE_DESCRIPTION_SENTINEL',
+            parameters: { type: 'object' }
+          }
+        ]
+      }
+    ]
+  };
+  const model = new MockLanguageModelV3({
+    doStream: async () => ({
+      ...createStream(
+        textChunks('Here are options.'),
+        'stop',
+        {
+          google: {
+            promptFeedback: { blockReason: 'SAFETY' },
+            safetyRatings: [
+              { category: 'HARM_CATEGORY_UNSPECIFIED', probability: 'NEGLIGIBLE' }
+            ]
+          }
+        },
+        'STOP'
+      ),
+      request: { body: providerRequest }
+    })
+  });
+  const response = await request(createChatApp({ mcpUrl, model }))
+    .post('/api/chat')
+    .set('Authorization', `Bearer ${token}`)
+    .set('x-twiggy-eval-metrics', '1')
+    .set('x-twiggy-replay-metrics', '1')
+    .send(uiChatRequest([userMessage('Find dinner for me.')]));
+
+  assert.equal(response.status, 200);
+  const events = response.text
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('data: ') && line !== 'data: [DONE]')
+    .map((line) => JSON.parse(line.slice(6)));
+  const replay = events.find((event) => event.type === 'finish')
+    ?.messageMetadata.twiggyReplay;
+  assert.equal(replay.steps.length, 1);
+  assert.equal(replay.steps[0].rawProviderFinishReason, 'STOP');
+  assert.equal(
+    replay.steps[0].providerSafety.google.promptFeedback.blockReason,
+    'SAFETY'
+  );
+  assert.equal(replay.steps[0].promptSizes.systemPrompt.characters > 0, true);
+  assert.equal(replay.steps[0].promptSizes.toolDefinitions.characters > 0, true);
+  assert.equal(replay.finalStepMessages.length, 2);
+  const serializedReplay = JSON.stringify(replay);
+  assert.doesNotMatch(
+    serializedReplay,
+    /PRIVATE_API_KEY|PRIVATE_CONFIRMATION|PRIVATE_DESCRIPTION_SENTINEL|person@example\.test/
   );
 });
 
