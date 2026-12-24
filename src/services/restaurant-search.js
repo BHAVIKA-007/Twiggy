@@ -75,6 +75,7 @@ export function createRestaurantSearchService({
       dishesPerRestaurant = Number.POSITIVE_INFINITY
     } = {}
   ) {
+    const textQuery = query.query?.trim().toLowerCase();
     const cityRestaurants = await executeLean(
       RestaurantModel.find({ city: query.city })
     );
@@ -87,7 +88,10 @@ export function createRestaurantSearchService({
         : { lat: query.lat, lng: query.lng };
 
     const matchingRestaurants = cityRestaurants.filter((restaurant) => {
-      if (query.cuisine !== undefined && restaurant.cuisine !== query.cuisine) {
+      if (
+        query.cuisine !== undefined &&
+        !restaurant.cuisine.toLowerCase().includes(query.cuisine.trim().toLowerCase())
+      ) {
         return false;
       }
       if (query.minRating !== undefined && restaurant.rating < query.minRating) {
@@ -109,10 +113,24 @@ export function createRestaurantSearchService({
     for (const dish of dishes) {
       const restaurant = restaurantsById.get(dish.restaurant_id);
       if (!restaurant) continue;
+      const restaurantMatchesText =
+        textQuery &&
+        (restaurant.name.toLowerCase().includes(textQuery) ||
+          restaurant.cuisine.toLowerCase().includes(textQuery));
+      if (
+        textQuery &&
+        !restaurantMatchesText &&
+        !dish.name.toLowerCase().includes(textQuery)
+      ) {
+        continue;
+      }
       if (user && !isDishAllowed(user, dish)) continue;
       if (query.veg === true && dish.veg_type !== 'veg') continue;
       if (query.maxPrice !== undefined && dish.price > query.maxPrice) continue;
       if (query.minSpice !== undefined && dish.spice_level < query.minSpice) {
+        continue;
+      }
+      if (query.maxSpice !== undefined && dish.spice_level > query.maxSpice) {
         continue;
       }
 

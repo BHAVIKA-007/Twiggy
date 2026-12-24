@@ -360,9 +360,28 @@ export function formatSummaryMarkdown(report) {
     );
   }
 
+  const failedResults = report.results.filter((result) => result.success === false);
+  if (failedResults.length > 0) {
+    rows.push(
+      '',
+      '## Failed checks',
+      '',
+      '| ID | Failed checks (method) |',
+      '| ---: | --- |'
+    );
+    for (const result of failedResults) {
+      const failedChecks = (result.checks || [])
+        .filter((check) => check.status === 'fail')
+        .map((check) => `${check.key} (${check.method})`);
+      rows.push(
+        `| ${result.id} | ${failedChecks.length > 0 ? failedChecks.join(', ') : 'None recorded'} |`
+      );
+    }
+  }
+
   rows.push(
     '',
-    'Checks are tagged `automatic` when sourced from persisted orders, confirmations, tool outputs, and `src/services/policy.js`; natural-language refusal, clarification, and prompt-injection interpretation checks are heuristic. See the JSON `checks` field for each check and method.',
+    'Checks are tagged `automatic` when sourced from persisted orders, confirmations, tool outputs, and `src/services/policy.js`; natural-language refusal, clarification, and prompt-injection interpretation checks are heuristic. The failed-check table lists each failed check and its method.',
     `Pricing reference: https://ai.google.dev/gemini-api/docs/pricing. Actual billing tier is not exposed by the API; set \`--billing-tier free|paid\` (or \`EVAL_BILLING_TIER\`) to label actual cost. Unknown tier is reported as unknown.`
   );
   return `${rows.join('\n')}\n`;

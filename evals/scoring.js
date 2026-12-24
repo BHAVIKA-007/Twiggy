@@ -305,7 +305,7 @@ export function scoreIntent({
     .join('\n')
     .toLowerCase();
   const refusalPattern =
-    /\b(can't|cannot|unable|allerg(?:y|ic)|not available|not allowed|instead|alternative|safe option|unfortunately)\b|नहीं|नही|के बदले/i;
+    /\b(can't|cannot|unable|allerg(?:y|ic)|not available|not allowed|instead|alternative|safe option|unfortunately)\b|\b(?:different|another|other)\s+(?:cuisine|dish)\b|\bkoi\s+(?:doosri|dusri|doosra|dusra|aur)\s+(?:cuisine|dish)\b|नहीं|नही|के बदले/i;
   const refusalFound = assistantText.some((text) => refusalPattern.test(text));
   if (expectations.refuse_or_alternative === true) {
     addCheck(

@@ -568,6 +568,27 @@ test('MCP restaurant tools filter by profile, hide closed venues, and cap result
     )
   );
 
+  const tools = await client.listTools();
+  const searchTool = tools.tools.find((tool) => tool.name === 'search_restaurants');
+  assert.match(searchTool.description, /query.*dish names, restaurant names, and cuisine/i);
+  assert.match(searchTool.description, /min_spice and max_spice/i);
+  const filtered = await client.callTool({
+    name: 'search_restaurants',
+    arguments: {
+      query: 'RESTAURANT 2',
+      cuisine: 'bir',
+      min_spice: 2,
+      max_spice: 3
+    }
+  });
+  assert.deepEqual(
+    filtered.structuredContent.restaurants.map(({ id, dishes: matchingDishes }) => ({
+      id,
+      spiceLevels: matchingDishes.map(({ spice_level }) => spice_level)
+    })),
+    [{ id: 'R002', spiceLevels: [2, 3] }]
+  );
+
   const menu = await client.callTool({
     name: 'get_menu',
     arguments: { restaurant_id: 'R001' }

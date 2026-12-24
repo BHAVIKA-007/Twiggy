@@ -5,7 +5,6 @@ import Restaurant from '../models/restaurant.js';
 import { addToCart, viewCart } from '../services/cart.js';
 import {
   CITIES,
-  CUISINES,
   createRestaurantSearchService,
   toDishResponse,
   toRestaurantResponse
@@ -259,16 +258,18 @@ export function createTwiggyMcpServer({
     'search_restaurants',
     {
       description:
-        'Search open restaurants and menu items allowed by the authenticated user profile.',
+        'Search open restaurants and menu items allowed by the authenticated user profile. Optional parameters: city limits results to a city (defaults to the profile city); query is a case-insensitive partial match against dish names, restaurant names, and cuisine; cuisine is a case-insensitive partial cuisine match; veg filters to vegetarian dishes; max_price sets the maximum dish price; min_rating sets the minimum restaurant rating; max_eta sets the maximum dish ETA in minutes; min_spice and max_spice set inclusive spice-level bounds.',
       inputSchema: z
         .object({
           city: z.enum(CITIES).optional(),
-          cuisine: z.enum(CUISINES).optional(),
+          query: z.string().trim().min(1).max(100).optional(),
+          cuisine: z.string().trim().min(1).max(100).optional(),
           veg: z.boolean().optional(),
           max_price: z.number().finite().nonnegative().optional(),
           min_rating: z.number().min(0).max(5).optional(),
           max_eta: z.number().int().nonnegative().optional(),
-          min_spice: z.number().int().min(1).max(5).optional()
+          min_spice: z.number().int().min(1).max(5).optional(),
+          max_spice: z.number().int().min(0).max(5).optional()
         })
         .strict(),
       outputSchema: searchOutputSchema
@@ -278,12 +279,14 @@ export function createTwiggyMcpServer({
         restaurants: await searchService.searchRestaurants(
           {
             city: input.city || user.city,
+            query: input.query,
             cuisine: input.cuisine,
             veg: input.veg,
             maxPrice: input.max_price,
             minRating: input.min_rating,
             maxEta: input.max_eta,
-            minSpice: input.min_spice
+            minSpice: input.min_spice,
+            maxSpice: input.max_spice
           },
           {
             user,

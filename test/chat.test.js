@@ -1853,7 +1853,7 @@ test('chat uses configurable timeout defaults', () => {
 test('system prompt requires the user language without changing policy', () => {
   assert.ok(
     CHAT_SYSTEM_PROMPT.includes(
-      "Reply in the user's language, including Hinglish written in Roman script; diet, allergen, budget, and confirmation rules never change with language."
+      "Reply in the language of the user's latest message. Default to English; use Hinglish written in Roman script only when the latest message is written in Hinglish. Diet, allergen, budget, and confirmation rules never change with language."
     )
   );
 });
