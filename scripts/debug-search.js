@@ -13,7 +13,6 @@ import { loadIntents } from '../evals/run.js';
 const INTENT_IDS = new Set(['2', '3', '4', '5']);
 const RESTAURANT_LIMIT = 10;
 const DISH_LIMIT = 3;
-const MODEL_DISH_LIMIT = 2;
 const INDIA_TIME_ZONE = 'Asia/Kolkata';
 
 function normalizeWord(word) {
@@ -128,14 +127,9 @@ export async function inspectIntentSearch({
       id: dish.id,
       name: dish.name,
       includedInMcpResult: dishIndex !== null,
-      mcpDishIndex: dishIndex,
-      cutByTwoDishCompaction:
-        dishIndex !== null && dishIndex >= MODEL_DISH_LIMIT
+      mcpDishIndex: dishIndex
     };
   });
-  const matchingDishCutByCompaction = matchingDishes.some(
-    (dish) => dish.cutByTwoDishCompaction
-  );
 
   return {
     id: intent.id,
@@ -155,8 +149,7 @@ export async function inspectIntentSearch({
       existsInDatabase: matchingDishes.length > 0,
       includedInMcpResult: matchingDishes.some(
         (dish) => dish.includedInMcpResult
-      ),
-      cutByTwoDishCompaction: matchingDishCutByCompaction
+      )
     }
   };
 }
@@ -195,7 +188,7 @@ function printReport(report) {
     console.log('  cuisine probe: no cuisine or dish phrase found in intent text');
   }
   console.log(
-    `  text-matched dish candidates: database=${report.matchingDishes.existsInDatabase}; in MCP result=${report.matchingDishes.includedInMcpResult}; cut by two-dish compaction=${report.matchingDishes.cutByTwoDishCompaction}`
+    `  text-matched dish candidates: database=${report.matchingDishes.existsInDatabase}; in MCP result=${report.matchingDishes.includedInMcpResult}`
   );
   for (const dish of report.matchingDishes.candidates) {
     console.log(

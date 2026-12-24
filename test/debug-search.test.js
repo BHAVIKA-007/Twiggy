@@ -62,7 +62,7 @@ function dish(id, restaurantId, name, vegType, allergens = []) {
   };
 }
 
-test('debug search reports staged filters and a dish hidden by model compaction', async () => {
+test('debug search reports staged filters and whether mentioned dishes reach MCP results', async () => {
   const restaurants = [
     restaurant('R1', 'Pune', 'Biryani'),
     restaurant('R2', 'Pune', 'Biryani', false)
@@ -104,20 +104,17 @@ test('debug search reports staged filters and a dish hidden by model compaction'
         id: 'D3',
         name: 'Paneer Biryani',
         includedInMcpResult: true,
-        mcpDishIndex: 2,
-        cutByTwoDishCompaction: true
+        mcpDishIndex: 2
       },
       {
         id: 'D4',
         name: 'Paneer Biryani',
         includedInMcpResult: false,
-        mcpDishIndex: null,
-        cutByTwoDishCompaction: false
+        mcpDishIndex: null
       }
     ],
     existsInDatabase: true,
-    includedInMcpResult: true,
-    cutByTwoDishCompaction: true
+    includedInMcpResult: true
   });
 });
 
@@ -162,13 +159,11 @@ test('dish text passed as cuisine is exact-matched, while allergens can remove i
         id: 'D5',
         name: 'Prawn Curry',
         includedInMcpResult: false,
-        mcpDishIndex: null,
-        cutByTwoDishCompaction: false
+        mcpDishIndex: null
       }
     ],
     existsInDatabase: true,
-    includedInMcpResult: false,
-    cutByTwoDishCompaction: false
+    includedInMcpResult: false
   });
 });
 

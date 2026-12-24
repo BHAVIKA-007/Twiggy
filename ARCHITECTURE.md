@@ -1,5 +1,39 @@
 # Architecture
 
+## System overview
+
+```mermaid
+flowchart LR
+  Browser["React web app"] -->|"Bearer-authenticated REST"| API["Express API"]
+  API --> Chat["POST /api/chat"]
+  Chat -->|"Vercel AI SDK"| Gemini["Gemini"]
+  Chat -->|"Bearer + Streamable HTTP"| MCPRoute["/mcp"]
+  MCPRoute --> Auth["Shared bearer authentication"]
+  Auth --> MCP["MCP server and 8 tools"]
+  MCP --> Services["Search, cart, and order services"]
+  Chat -->|"local gated place_order"| OrderService["Order service"]
+  Services --> Models["Mongoose models"]
+  OrderService --> Models
+  API --> Models
+  Models --> MongoDB[("MongoDB")]
+```
+
+The browser never chooses an MCP server. The chat route connects to this app's own `/mcp` endpoint with the authenticated user's bearer token. Chat placement is the exception: the remote `place_order` executor is removed and a local gated tool invokes the shared order service after Genie approval.
+
+## Data model
+
+| Collection | Stored data and relationships |
+| --- | --- |
+| `users` | User profile (`city`, `diet`, `allergens`, `budget`, and address); optional email/password credentials and bearer-token hashes are excluded from normal projections. |
+| `restaurants` | Seeded restaurant IDs, names, city/cuisine, coordinates, rating, opening hours/status, and description. |
+| `dishes` | Seeded dishes keyed by ID and linked to restaurants through `restaurant_id`; stores diet type, allergens, price, spice, and preparation time. |
+| `carts` | One cart per user; stores restaurant ID, dish IDs/quantities, allergen exclusions, optional total limit, and revision. Current price and policy data are read from dishes. |
+| `orders` | User-owned order and price/item snapshots, restaurant/delivery details, ETA, confirmation ID, and order status. |
+| `order_confirmations` | Server-issued confirmation ID, user ID, cart fingerprint, expiry, and one-use timestamp. |
+| `chat_order_approvals` | Per-user/per-conversation chat approval state, including the latest preview/message association and consumed approval identifiers. |
+
+Users own carts, orders, confirmations, and chat approval state. Restaurants have dishes; carts refer to dishes by ID, while placed orders retain their own item/price snapshot. The `Order` and `OrderConfirmation` documents are associated by their shared confirmation ID.
+
 ## Authentication
 
 `src/routes/auth.js` handles account creation and login. Passwords are bcrypt-hashed; each successful signup or login stores a fresh random token's SHA-256 hash and a 24-hour expiry on the user. A subsequent login replaces the prior token. The raw token is returned only to the client, and account secrets are excluded from default Mongoose projections and explicit response serializers.
@@ -28,6 +62,23 @@ Chat stream failures are categorized from AI SDK/Google error metadata and the r
 
 An empty model step is logged as a content-free event containing only its step number, finish reason, and provider metadata keys. If both tool use and the separate no-tools summary produce no user-facing text, the route builds a deterministic reply from the latest search/cart result, with up to three options and price/ETA when present. Evaluation metadata sets `fallbackReply`; `evals/run.js` persists `fallback_reply` in the trace and forces such a run to fail even if a text heuristic would otherwise pass. The opt-in `x-twiggy-replay-metrics: 1` header adds per-model-step diagnostics to the final message metadata without changing normal chat responses. `scripts/replay-evals.js` invokes one selected intent through the normal evaluator transport and writes ignored JSON/Markdown files under `evals/replay/`. Step diagnostics include AI SDK and raw provider finish reasons, allowlisted safety/block metadata, warnings, usage, sanitized tool arguments, tool-result sizes, and prompt component sizes. The JSON retains only the final step's sanitized provider message list; descriptions and credential, confirmation, and email values are removed. The system prompt content is not stored, and the Markdown summary includes only the intent and per-step diagnostics rather than message contents. Replay requires the running target server and its configured model. The regular evaluation report flags three or more identical restaurant-search results by a stable result signature; this guard is diagnostic only and does not affect execution or scoring.
 
+### Ask versus act
+
+The model may ask at most one clarifying question, and only when a missing detail could change the restaurant, dish, quantity, or order. When the request and profile provide enough information, it should search the profile city (unless the user names another), choose from suitable results, add the best option, and show a preview. It must not repeat a search after a suitable result is available. The preview question is a separate confirmation step; the server, not the model's wording, decides whether placement is authorized.
+
+### Guardrails and enforcement
+
+| Guardrail | Enforcement point |
+| --- | --- |
+| User identity and profile | `src/services/auth.js` authenticates bearer tokens; REST and MCP handlers use the resulting user. MCP tool arguments do not accept a user ID. |
+| City selection | The MCP search handler defaults to the authenticated profile city; the chat system prompt directs the model to use it unless the user names another city. |
+| Diet and allergens | `src/services/policy.js` is applied in search/menu/cart/order paths; prompt instructions are supplemental and cannot make an ineligible dish pass service checks. |
+| Restaurant status, prices, budget, and ETA | Shared restaurant-status, cart, delivery-ETA, and order services calculate or recheck these values against current database records. |
+| MCP order confirmation | `src/services/order.js` requires a matching, unexpired, unused confirmation for successful placement; totals above ₹2000 also require `confirm_high_value: true`. |
+| Genie human approval | `src/routes/chat.js` and `src/services/chat-order-approval.js` enforce the earlier preview, fresh user approval, and one-use high-value authorization before the local gated tool invokes the order service. This is separate from the MCP contract. |
+| Language, clarification, and search choice | System-prompt instructions guide model behavior; the latest-message language rule never changes service-enforced diet, allergen, budget, or confirmation checks. |
+| Untrusted tool text and secrets | The system prompt treats retrieved text as data; serializers and trace sanitizers omit descriptions and redact credentials. Genie approval tokens remain server-side; model-facing order results include the confirmation ID needed to continue the MCP contract. |
+
 ## Cart
 
 `src/models/cart.js` stores one cart per user, keyed by the user's MongoDB ObjectId. Cart items persist only dish IDs and quantities; current dish records supply prices and policy data when `src/services/cart.js` adds or views items. The cart also stores its restaurant ID, cumulative allergen exclusions, and optional `maxTotal`.
@@ -41,6 +92,8 @@ The detailed view includes current database-backed prices, restaurant status, ex
 `src/services/order.js` validates an order preview and placement against live user, cart, dish, and restaurant data. Preview records a random five-minute confirmation tied to the user's profile, exact cart lines and prices, saved exclusions/limit, restaurant, destination, and ETA. Placement checks confirmation existence, ownership, use, and expiry before reading the cart, then recomputes that snapshot and atomically marks the matching unused confirmation as used in MongoDB. Missing, unknown, other-user, expired, and already-used confirmation IDs each produce a distinct error; changed order details have a separate mismatch error. Placement then creates an order and clears the matching cart state. The order's unique confirmation ID and the atomic claim prevent reuse; cart clearing uses a compare-and-set on the previewed cart fields. If distinct previews race on the same cart, only one compare-and-set succeeds and the losing provisional order is deleted.
 
 `src/models/order-confirmation.js` stores the user-bound fingerprint, expiry, and use time. `src/models/order.js` stores item/price snapshots, delivery details, ETA, and the fixed order state. High-value confirmation is required only when total is greater than ₹2000. Successful placement clears items, restaurant ID, and `maxTotal`, while preserving the cart's saved allergen exclusions.
+
+The confirmation ID is generated by the server during preview and persisted with the user, cart fingerprint, expiry, and use state. It is not model-generated or trusted as proof by itself: keeping the capability server-owned lets placement verify ownership and unchanged order details, enforce expiry, and atomically prevent reuse across concurrent requests.
 
 Search and order previews share `src/services/delivery-eta.js`. With no user coordinates available, destination is the arithmetic mean of all restaurant coordinates in the user's profile city. Dish ETA is prep minutes plus rounded-up Haversine travel minutes at 20 km/h; order ETA is the maximum ETA across its items.
 

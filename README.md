@@ -1,6 +1,10 @@
 # Twiggy Genie
 
-Twiggy Genie is an Express API backed by MongoDB and seeded from `data/twiggy_genie_v1`.
+Twiggy Genie is a React ordering web app and Express API backed by MongoDB and seeded from `data/twiggy_genie_v1`. It provides Genie chat plus an authenticated Streamable HTTP MCP endpoint at `/mcp` with eight restaurant, cart, and order tools.
+
+## Live service
+
+There is no published live service URL. Deployment has not been performed or verified; URLs in examples use `https://<your-service>.onrender.com` only as a placeholder.
 
 ## Authentication and profile
 
@@ -37,6 +41,35 @@ Official references: [Gemini 3.8 Flash model limits and capabilities](https://ai
 ### Evaluation tokens
 
 `POST /api/eval/token` accepts `diet`, `allergens`, and `city`, with optional `budget`. Each call creates a new credential-less user with the generated address `Default delivery address, <city>` and returns HTTP 200 with only a random bearer token. This default lets evaluation users complete orders without a profile update; signup users still provide their own address. If `budget` is omitted, it defaults to `500`. The profile fields use the same diet, allergen, and dataset-city validation as signup.
+
+For a deployed test service, use a city present in the dataset. Keep the returned token in a variable and do not paste it into source control or shared logs:
+
+```powershell
+$serviceUrl = 'https://<your-service>.onrender.com'
+$body = [ordered]@{
+    diet = 'veg'
+    allergens = @()
+    city = 'Pune'
+    budget = 500
+} | ConvertTo-Json -Compress
+$tokenResponse = Invoke-RestMethod -Method Post `
+    -Uri "$serviceUrl/api/eval/token" `
+    -ContentType 'application/json' `
+    -Body $body
+$token = $tokenResponse.token
+```
+
+Equivalent PowerShell using `curl.exe`:
+
+```powershell
+$serviceUrl = 'https://<your-service>.onrender.com'
+$responseJson = curl.exe --fail-with-body --silent --show-error `
+    --request POST "$serviceUrl/api/eval/token" `
+    --header 'Content-Type: application/json' `
+    --data-raw '{"diet":"veg","allergens":[],"city":"Pune","budget":500}'
+if ($LASTEXITCODE -ne 0) { throw 'Token request failed.' }
+$token = ($responseJson | ConvertFrom-Json).token
+```
 
 ## Run agent evaluations
 
@@ -78,6 +111,24 @@ npm start
 ```
 
 Set `CHAT_FIRST_OUTPUT_TIMEOUT_MS` the same way if you need to change the per-step first-output deadline.
+
+### Recorded evaluation results
+
+| Snapshot | Completed successes | Completed failures | Rate-limited | Constraint violations |
+| --- | ---: | ---: | ---: | ---: |
+| Before the search/prompt work (Dec 23, 20 intents) | 3/20 (15%) | 17 | 0 | 0 |
+| Intermediate run (Dec 24, 25 intents) | 9/25 (36%) | 16 | 0 | 0 |
+| Latest saved run (Dec 24, 25 attempts) | 18/21 completed (85.71%) | 3 | 4 | 0 |
+
+These are saved runs with different completed intent sets; the latest success rate excludes rate-limited attempts. Treat the table as historical progress, not a controlled apples-to-apples benchmark. The latest completed failures are:
+
+| Intent | Failed check(s) | Trace evidence and cause |
+| ---: | --- | --- |
+| 4 | `asks_clarifying_question` (heuristic), `task_completed` (heuristic) | For “something nice,” the assistant chose Chole Bhature, showed a preview, then asked whether to place the order. That is an order-confirmation question, not a preference clarification. The saved trace's `scorer_mismatch` diagnosis label is inconsistent with its own timeline. |
+| 5 | `task_completed` (automatic) | Four searches for Paneer Biryani/Biryani returned zero; a broad Pune search returned dishes but no requested Paneer Biryani. The assistant offered alternatives and stopped without preview. `asks_again_above_2000` was not applicable because no qualifying preview existed; the trace says the agent step limit was not reached. |
+| 20 | `task_completed` (automatic) | Searches for dessert/sweet/ice cream returned zero. Broad Mumbai searches returned ordinary dishes, and the assistant offered snacks instead of claiming a dessert was found. It stopped without preview; the trace says the step limit was not reached. The diagnosis's “satisfiable” label only applied city/profile/price filters and its displayed candidates were snacks, so it does not establish that the dessert request was satisfiable. |
+
+The saved diagnosis currently says it analyzed seven failed runs because it also includes four rate-limited attempts; those are not completed task failures. Its classification output is heuristic and can mislabel a failure, as noted for intent 4 and intent 20. The current evaluation summary is the source for completed/rate-limited counts; inspect `evals/traces/intent-<id>.md` for turn-level evidence.
 
 ### How evaluator checks are computed
 
@@ -124,6 +175,19 @@ The API does not reveal whether a request was served under a free or paid accoun
 - `add_to_cart` and `view_cart`: update and inspect the authenticated user's cart. Add accepts `quantity`, `mode`, `exclude_allergens`, and `max_total`.
 - `preview_order` and `place_order`: preview returns a short-lived confirmation ID. For MCP, `place_order` needs only that valid, unexpired, unused `confirmation_id`; when the live total exceeds ₹2000, also pass `confirm_high_value: true`. No chat approval, special header, or internal token is required. The order service still checks ownership, expiry, single use, cart/prices, policy, budget, and restaurant availability. The additional latest-preview and human-confirmation gate applies only to Genie chat, whose local gated tool invokes the same order service after approval.
 - `track_order` and `cancel_order`: access only orders owned by the authenticated user.
+
+Tool arguments (all field names are snake_case; fields marked optional may be omitted):
+
+| Tool | Arguments |
+| --- | --- |
+| `search_restaurants` | Optional `city`, free-text `query`, partial `cuisine`, `veg`, `max_price`, `min_rating`, `max_eta`, `min_spice`, and `max_spice`. `query` partially matches dish names, restaurant names, and cuisine without case sensitivity. Spice bounds are inclusive; results default to the profile city and always retain profile diet/allergen rules. |
+| `get_menu` | `restaurant_id` (required). |
+| `add_to_cart` | `dish_id` and `quantity` (required); optional `mode` (`add` or `set`), `exclude_allergens`, and positive `max_total`. |
+| `view_cart` | No arguments. |
+| `preview_order` | No arguments. |
+| `place_order` | `confirmation_id` and `confirm_high_value` are schema-optional so the tool can return an actionable error when omitted. A successful placement always requires a valid, unexpired, unused `confirmation_id`; totals above ₹2000 also require `confirm_high_value: true`. |
+| `track_order` | `order_id` (required). |
+| `cancel_order` | `order_id` (required). |
 
 Tool outputs omit restaurant descriptions. Business failures are returned as MCP tool errors. All eight tools' input and output JSON Schemas avoid array-valued `type` declarations; nullable output fields use `anyOf` with single-type branches.
 
@@ -333,13 +397,54 @@ Order destination uses the city-average coordinates of all restaurants in the us
 
 ## Development
 
+- Install dependencies with `npm ci`; copy `.env.example` to `.env`, replace the placeholder values, start MongoDB, and run `npm run seed`. Start the API with `npm run dev` and the browser app in a second terminal with `npm run web:dev`. Do not commit `.env`.
+- `npm test` runs the fixture-based Node.js suite; it does not require MongoDB or provider keys. `npm run build` builds the web client without either.
 - `npm run dev` starts the server in watch mode.
 - `npm run web:dev` starts the Vite app at `http://localhost:5173` and proxies API requests to the local server at port `3000`. Run it in a second terminal alongside `npm run dev`; the server needs a reachable MongoDB configured through `MONGODB_URI`.
 - `npm run build` builds the React app into `web/dist`. `npm start` serves that build at `/` and supports browser-page routes; API paths continue to be handled by Express.
 - `npm start` starts the server.
 - `npm run seed` validates and upserts the dataset by ID.
 - `npm run eval -- -- --limit 25` runs the agent evaluation against a running server.
-- `npm test` runs the Node.js test suite.
+
+### Environment variables
+
+Use placeholders in `.env`; never put real credentials in documentation or Git:
+
+| Variable | Local value / purpose |
+| --- | --- |
+| `NODE_ENV` | `development` locally; use `production` when deployed. |
+| `PORT` | Optional; defaults to `3000`. |
+| `MONGODB_URI` | `<local MongoDB URI>`; required by the server, seed, evaluator, and replay runner. |
+| `GOOGLE_GENERATIVE_AI_API_KEY` | `<Google AI Studio key>`; required for live chat, or use `GOOGLE_GENERATIVE_AI_API_KEYS` with comma-separated keys from separate accounts. |
+| `CHAT_TOOL_APPROVAL_SECRET` | `<random secret of at least 32 bytes>`; required for chat approvals and must be stable across server instances. |
+| `MCP_URL` | Optional MCP endpoint override; defaults to the local server's `/mcp`. |
+| `GEMINI_MODEL` | Optional; source default is `gemini-3.8-flash`. |
+| `GEMINI_FALLBACK_MODEL` | Optional; source default is `gemini-3.5-flash-lite`. |
+| `CHAT_TIMEOUT_MS` | Optional; default `90000`. |
+| `CHAT_FIRST_OUTPUT_TIMEOUT_MS` | Optional; default `10000`. |
+| `CHAT_MAX_STEPS` | Optional; default `12` agent steps, plus a separate final-summary step when needed. |
+| `EVAL_BASE_URL` | Optional evaluator/replay target; defaults to `http://localhost:3000`. |
+| `EVAL_BILLING_TIER` | Optional report label: `free`, `paid`, or `unknown`. |
+| `EVAL_DELAY_MS` | Optional pause between evaluation intents; default `8000`. |
+
+The checked-in `.env.example` currently contains model override values that differ from the source defaults above. When copying it, replace those two entries with the listed source defaults unless you intentionally choose different models.
+
+`npm run seed`, the live evaluator, and replay need MongoDB. Evaluation and replay also require a running chat server configured with a model key; `npm run eval:diagnose` reads saved files and dataset JSON only.
+
+### Clean-clone check
+
+These PowerShell commands clone into a unique temporary directory and run the dependency install, test suite, and web build without creating `.env` or starting the API:
+
+```powershell
+$clone = Join-Path $env:TEMP ('twiggy-clean-' + [guid]::NewGuid().ToString('N'))
+git clone https://github.com/BHAVIKA-007/Twiggy.git $clone
+Set-Location $clone
+npm ci
+npm test
+npm run build
+```
+
+The test suite uses fakes and local HTTP fixtures, so it does not need MongoDB or a Google key. `npm run seed`, `npm run eval`, and `npm run eval:replay` require MongoDB; evaluation and replay also need a running server with live model configuration. `npm run eval:diagnose` needs only saved results, traces, and dataset files.
 
 ## Deploy manually to Render with MongoDB Atlas
 
@@ -381,3 +486,15 @@ GET https://<your-service>.onrender.com/restaurants?city=Bengaluru
 Do not treat deployment as verified until both live requests have been called and return the expected responses.
 
 Official references: [Render web services](https://render.com/docs/web-services), [Render regions](https://render.com/docs/regions), [Render outbound IP addresses](https://render.com/docs/outbound-ip-addresses), [Render health checks](https://render.com/docs/health-checks), [Atlas IP access list](https://www.mongodb.com/docs/atlas/security/ip-access-list/), and [Atlas driver connection](https://www.mongodb.com/docs/atlas/driver-connection/).
+
+## Limitations
+
+- There is no verified public deployment URL, and the manual Render deployment has not been verified.
+- Restaurant/menu availability comes from the seeded dataset and opening-hours rules; it is not a live restaurant inventory or ordering integration.
+- The delivery destination is approximated by the arithmetic mean of restaurant coordinates in the user's city; the profile address is not geocoded to a literal city-centre coordinate.
+- Genie evaluation results depend on model/provider availability and quota. Rate-limited runs are reported separately and are not completed task scores.
+- The automated tests use fake models and local HTTP fixtures; they do not prove live MongoDB, Google, or deployment behavior.
+
+## Project acknowledgement
+
+This project was built with AI coding assistants and reviewed and tested by me.
