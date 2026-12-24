@@ -94,12 +94,20 @@ test('parseArguments supports IDs, limits, and an explicit billing tier', () => 
     '25',
     '--billing-tier',
     'free',
-    '--retry-errors'
+    '--retry-errors',
+    '--rerun-failed',
+    '--force'
   ]);
   assert.deepEqual(parsed.ids, ['1', '2', 'hi-1']);
   assert.equal(parsed.limit, 25);
   assert.equal(parsed.billingTier, 'free');
   assert.equal(parsed.retryErrors, true);
+  assert.equal(parsed.rerunFailed, true);
+  assert.equal(parsed.force, true);
+  assert.equal(
+    parseArguments([]).tracesPath.endsWith(join('evals', 'traces')),
+    true
+  );
 });
 
 test('default evaluation input contains all 40 English and five Hinglish cases', async () => {
@@ -547,8 +555,22 @@ test('runner persists ordered tool traces and a redacted final assistant reply',
         toolCallId: 'search-call',
         output: {
           restaurants: [
-            { id: 'R1', description: 'not stored' },
-            { id: 'R2', description: 'not stored' }
+            {
+              id: 'R1',
+              name: 'Restaurant 1',
+              description: 'RESTAURANT_DESCRIPTION_SENTINEL',
+              dishes: [
+                {
+                  id: 'D1',
+                  name: 'Fixture Dish',
+                  price: 180,
+                  spice_level: 2,
+                  eta_minutes: 25,
+                  description: 'DISH_DESCRIPTION_SENTINEL'
+                }
+              ]
+            },
+            { id: 'R2', name: 'Restaurant 2', description: 'not stored' }
           ]
         }
       },
@@ -591,7 +613,7 @@ test('runner persists ordered tool traces and a redacted final assistant reply',
         {
           id: 'trace',
           profile: { diet: 'veg', allergens: [], city: 'Pune' },
-          text: 'Trace fixture',
+          text: 'Trace fixture: chat@example.test',
           expect: { asks_clarifying_question: true }
         }
       ],
@@ -611,6 +633,7 @@ test('runner persists ordered tool traces and a redacted final assistant reply',
         error: null,
         arguments: {
           city: 'Pune',
+          query: null,
           cuisine: 'Biryani',
           filters: {
             veg: true,
@@ -631,10 +654,24 @@ test('runner persists ordered tool traces and a redacted final assistant reply',
       result.finalAssistantReply,
       'Done. Bearer [REDACTED]; api_key=[REDACTED]; accessToken=[REDACTED]'
     );
+    const traceJson = await readFile(
+      join(directory, 'traces', 'intent-trace.json'),
+      'utf8'
+    );
+    const traceMarkdown = await readFile(
+      join(directory, 'traces', 'intent-trace.md'),
+      'utf8'
+    );
+    assert.match(traceJson, /Fixture Dish/);
+    assert.match(traceJson, /"price": 180/);
+    assert.match(traceJson, /"spice_level": 2/);
+    assert.match(traceJson, /"eta_minutes": 25/);
+    assert.match(traceJson, /REDACTED_EMAIL/);
+    assert.match(traceMarkdown, /### \d+\. assistant_text/);
     const persistedResults = await readFile(resultsPath, 'utf8');
     assert.doesNotMatch(
-      persistedResults,
-      /fixture-eval-token|FAKE_API_KEY_SENTINEL|FIXTURE_APPROVAL_TOKEN|NOT_STORED_SEARCH_TOKEN|not an allowed search argument|not stored/
+      `${persistedResults}\n${traceJson}\n${traceMarkdown}`,
+      /fixture-eval-token|FAKE_API_KEY_SENTINEL|FIXTURE_APPROVAL_TOKEN|NOT_STORED_SEARCH_TOKEN|not an allowed search argument|RESTAURANT_DESCRIPTION_SENTINEL|DISH_DESCRIPTION_SENTINEL|chat@example\.test/
     );
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -940,6 +977,113 @@ test('retry-errors reruns only errored intents from the results file', async () 
     assert.equal(report.results.find((result) => result.id === 'errored').status, 'completed');
     assert.equal(report.results.find((result) => result.id === 'rate-limited').status, 'rate_limited');
     assert.equal(report.results.find((result) => result.id === 'timed-out').status, 'timed_out');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('rerun-failed selects only saved failures, --force reruns all, and replacements keep history', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'twiggy-eval-rerun-failed-'));
+  const resultsPath = join(directory, 'results.json');
+  const summaryPath = join(directory, 'summary.md');
+  const intents = ['failed', 'passed', 'errored'].map((id) => ({
+    id,
+    profile: { diet: 'veg', allergens: [], city: 'Pune' },
+    text: `Fixture ${id}`,
+    expect: {}
+  }));
+  const hashFor = (intent) =>
+    createHash('sha256').update(JSON.stringify(intent)).digest('hex');
+  await writeFile(
+    resultsPath,
+    JSON.stringify({
+      results: [
+        {
+          id: 'failed',
+          intentHash: hashFor(intents[0]),
+          status: 'completed',
+          success: false,
+          historyNote: 'original-failed'
+        },
+        {
+          id: 'passed',
+          intentHash: hashFor(intents[1]),
+          status: 'completed',
+          success: true
+        },
+        {
+          id: 'errored',
+          intentHash: hashFor(intents[2]),
+          status: 'errored',
+          success: null
+        }
+      ]
+    })
+  );
+  const requestedUrls = [];
+  const fetchImpl = async (url) => {
+    requestedUrls.push(String(url));
+    if (String(url).endsWith('/api/eval/token')) {
+      return Response.json({ token: 'fixture-eval-token' });
+    }
+    return sseMessage('I cannot complete this fixture order.', 'assistant-rerun', usage());
+  };
+  const runOptions = {
+    intents,
+    resultsPath,
+    summaryPath,
+    database: validDatabase(),
+    fetchImpl,
+    requestIntervalMs: 0,
+    intentDelayMs: 0,
+    delayFn: async () => {}
+  };
+
+  try {
+    const failedOnly = await runEvaluation({
+      ...runOptions,
+      rerunFailed: true
+    });
+    assert.equal(requestedUrls.length, 2);
+    assert.deepEqual(
+      failedOnly.results.find((result) => result.id === 'failed').history,
+      [
+        {
+          id: 'failed',
+          intentHash: hashFor(intents[0]),
+          status: 'completed',
+          success: false,
+          historyNote: 'original-failed'
+        }
+      ]
+    );
+    assert.equal(
+      failedOnly.results.find((result) => result.id === 'passed').success,
+      true
+    );
+    assert.equal(
+      failedOnly.results.find((result) => result.id === 'errored').status,
+      'errored'
+    );
+
+    requestedUrls.length = 0;
+    const forced = await runEvaluation({
+      ...runOptions,
+      force: true
+    });
+    assert.equal(requestedUrls.length, 6);
+    assert.equal(
+      forced.results.find((result) => result.id === 'failed').history.length,
+      2
+    );
+    assert.equal(
+      forced.results.find((result) => result.id === 'passed').history.length,
+      1
+    );
+    assert.equal(
+      forced.results.find((result) => result.id === 'errored').history.length,
+      1
+    );
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

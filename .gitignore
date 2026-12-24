@@ -2,3 +2,4 @@ node_modules/
 .env
 WORKLOG.md
 /web/dist/
+/evals/traces/

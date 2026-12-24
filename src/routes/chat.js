@@ -1567,8 +1567,13 @@ export function createChatRouter(options = {}) {
             });
             const modelOutputPromise = forwardUIMessageStream(writer, modelOutput);
             const text = await result.text;
-            let finishReason = await result.finishReason;
-            const steps = text.trim() ? [] : await result.steps;
+            const steps = await result.steps;
+            const initialFinishReason = await result.finishReason;
+            let finishReason = initialFinishReason;
+            const stepLimitReached =
+              !text.trim() &&
+              steps.length >= maxSteps &&
+              initialFinishReason === 'tool-calls';
             await modelOutputPromise;
 
             const usages = [];
@@ -1619,6 +1624,9 @@ export function createChatRouter(options = {}) {
               finish.messageMetadata = {
                 twiggyEval: {
                   modelName: getModelName(retryingModel),
+                  agentStepCount: steps.length,
+                  agentMaxSteps: maxSteps,
+                  stepLimitReached,
                   ...usage
                 }
               };

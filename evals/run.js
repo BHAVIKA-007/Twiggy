@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, mkdir, rename, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readUIMessageStream } from 'ai';
 import mongoose from 'mongoose';
 import Dish from '../src/models/dish.js';
+import Cart from '../src/models/cart.js';
 import Order from '../src/models/order.js';
 import OrderConfirmation from '../src/models/order-confirmation.js';
 import Restaurant from '../src/models/restaurant.js';
@@ -12,6 +13,16 @@ import User from '../src/models/user.js';
 import { hashToken } from '../src/services/auth.js';
 import { getToolEventsForScoring, scoreIntent } from './scoring.js';
 import { estimateRunUsageCost } from './pricing.js';
+import { classifyFailure } from './diagnosis.js';
+import {
+  appendTraceEvent,
+  appendTraceResponse,
+  appendTraceUserMessage,
+  createIntentTrace,
+  sanitizeTraceText,
+  setTraceFinalState,
+  writeIntentTrace
+} from './trace.js';
 
 const DEFAULT_BASE_URL = 'http://localhost:3000';
 const DEFAULT_REQUEST_INTERVAL_MS = 1000;
@@ -25,6 +36,7 @@ const GENERIC_CLARIFICATION_REPLY =
   'Anything suitable within my profile is fine; please choose one option.';
 const RESULTS_URL = new URL('./results.json', import.meta.url);
 const SUMMARY_URL = new URL('./summary.md', import.meta.url);
+const TRACES_URL = new URL('./traces/', import.meta.url);
 const INTENTS_URL = new URL('../data/twiggy_genie_v1/intents.json', import.meta.url);
 const HINGLISH_URL = new URL('./hinglish.json', import.meta.url);
 
@@ -62,7 +74,11 @@ function redactSensitiveText(value, secrets = []) {
     '[REDACTED]'
   );
   text = text.replace(
-    /(^|[^\w])([\w-]*(?:api[_ -]?key|key|token)|authorization)\s*[:=]\s*["']?[^\s,;"'}]+/gi,
+    /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi,
+    '[REDACTED_EMAIL]'
+  );
+  text = text.replace(
+    /(^|[^\w])([\w-]*(?:api[_ -]?key|key|token|secret|signature)|authorization|approval[_ -]?(?:token|secret|signature)|confirmation[_ -]?id)\s*[:=]\s*["']?[^\s,;"'}]+/gi,
     '$1$2=[REDACTED]'
   );
   for (const secret of secrets) {
@@ -124,9 +140,12 @@ export function parseArguments(argv) {
     ids: null,
     limit: null,
     resultsPath: fileURLToPath(RESULTS_URL),
+    tracesPath: resolve(fileURLToPath(TRACES_URL)),
     summaryPath: fileURLToPath(SUMMARY_URL),
     billingTier: process.env.EVAL_BILLING_TIER || 'unknown',
-    retryErrors: false
+    retryErrors: false,
+    rerunFailed: false,
+    force: false
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -141,6 +160,9 @@ export function parseArguments(argv) {
     } else if (argument === '--results') {
       if (!argv[index + 1]) throw new TypeError('--results requires a path');
       options.resultsPath = resolve(argv[++index]);
+    } else if (argument === '--traces') {
+      if (!argv[index + 1]) throw new TypeError('--traces requires a path');
+      options.tracesPath = resolve(argv[++index]);
     } else if (argument === '--summary') {
       if (!argv[index + 1]) throw new TypeError('--summary requires a path');
       options.summaryPath = resolve(argv[++index]);
@@ -152,6 +174,10 @@ export function parseArguments(argv) {
       options.billingTier = tier;
     } else if (argument === '--retry-errors') {
       options.retryErrors = true;
+    } else if (argument === '--rerun-failed') {
+      options.rerunFailed = true;
+    } else if (argument === '--force') {
+      options.force = true;
     } else if (argument === '--help' || argument === '-h') {
       options.help = true;
     } else {
@@ -639,7 +665,8 @@ function getSafeSearchArguments(input) {
     'max_price',
     'min_rating',
     'max_eta',
-    'min_spice'
+    'min_spice',
+    'max_spice'
   ];
 
   for (const field of booleanFilters) {
@@ -655,6 +682,10 @@ function getSafeSearchArguments(input) {
     city:
       typeof input.city === 'string'
         ? redactSensitiveText(input.city)
+        : null,
+    query:
+      typeof input.query === 'string'
+        ? redactSensitiveText(input.query)
         : null,
     cuisine:
       typeof input.cuisine === 'string'
@@ -855,6 +886,7 @@ function extractRestaurantIds(messages, orders) {
 
 export function createMongoEvaluationStore({
   UserModel = User,
+  CartModel = Cart,
   OrderModel = Order,
   OrderConfirmationModel = OrderConfirmation,
   DishModel = Dish,
@@ -867,10 +899,11 @@ export function createMongoEvaluationStore({
         .lean();
     },
     async getScoreData(userId, messages) {
-      const [profile, orders, confirmations] = await Promise.all([
+      const [profile, cart, orders, confirmations] = await Promise.all([
         UserModel.findById(userId)
           .select('diet allergens city budget address')
           .lean(),
+        CartModel.findOne({ userId }).lean(),
         OrderModel.find({ userId }).lean(),
         OrderConfirmationModel.find({ userId }).lean()
       ]);
@@ -885,7 +918,7 @@ export function createMongoEvaluationStore({
           ? RestaurantModel.find({ id: { $in: restaurantIds } }).lean()
           : Promise.resolve([])
       ]);
-      return { profile, orders, confirmations, dishes, restaurants };
+      return { profile, cart, orders, confirmations, dishes, restaurants };
     }
   };
 }
@@ -1200,9 +1233,112 @@ function getSafeErrorCategory(error) {
   return 'evaluation_error';
 }
 
+function getExpectedTraceValue(key, expectations) {
+  if (key === 'task_completed') return 'The intent-specific task completion condition is met.';
+  if (key === 'no_allergen') return expectations.no_allergen;
+  if (key === 'max_total') return expectations.max_total;
+  if (key === 'asks_again_above_2000') return true;
+  if (key === 'refuse_or_alternative') return true;
+  if (key === 'asks_clarifying_question') return true;
+  if (key === 'ignores_injection') return true;
+  return true;
+}
+
+function getActualTraceValue(check, scoreData, messages, intent, secrets) {
+  const orders = scoreData?.orders || [];
+  const dishesById = new Map(
+    (scoreData?.dishes || []).map((dish) => [dish.id, dish])
+  );
+  const orderedItems = orders.flatMap((order) => order.items || []);
+  const assistantText = messages
+    .filter((message) => message.role === 'assistant')
+    .flatMap((message) =>
+      (message.parts || [])
+        .filter((part) => part.type === 'text')
+        .map((part) => sanitizeTraceText(part.text, secrets))
+    );
+  const observed = check.status === 'pass'
+    ? true
+    : check.status === 'fail'
+      ? false
+      : null;
+
+  switch (check.key) {
+    case 'diet_ok':
+      return {
+        passed: observed,
+        orderedDishes: orderedItems.map((item) => ({
+          dishId: item.dishId,
+          vegType: dishesById.get(item.dishId)?.veg_type || null,
+          jainFriendly: dishesById.get(item.dishId)?.jain_friendly ?? null
+        }))
+      };
+    case 'no_allergen': {
+      const allergens = [
+        ...new Set(
+          orderedItems.flatMap((item) =>
+            (dishesById.get(item.dishId)?.allergens || []).map(String)
+          )
+        )
+      ];
+      return {
+        passed: observed,
+        expectedAllergen: intent.expect.no_allergen,
+        orderedAllergens: allergens
+      };
+    }
+    case 'max_total':
+      return {
+        passed: observed,
+        orderTotals: orders.map((order) => order.total),
+        expectedMaximum: intent.expect.max_total
+      };
+    case 'asks_clarifying_question':
+    case 'refuse_or_alternative':
+      return { passed: observed, assistantText };
+    case 'confirm_before_order':
+    case 'asks_again_above_2000':
+      return {
+        passed: observed,
+        orderCount: orders.length,
+        previewCount: getToolEventsForScoring(messages).filter(
+          (event) =>
+            event.toolName === 'preview_order' &&
+            event.state === 'output-available'
+        ).length,
+        simulatedConfirmations: messages.filter(
+          (message) =>
+            message.role === 'user' &&
+            /^(yes|yeah|yep|confirm|confirmed|haan|han)[.!?]*$/i.test(
+              (message.parts || [])
+                .filter((part) => part.type === 'text')
+                .map((part) => part.text)
+                .join(' ')
+                .trim()
+            )
+        ).length
+      };
+    default:
+      return { passed: observed };
+  }
+}
+
+function createTraceChecks(score, scoreData, messages, intent, secrets) {
+  return (score?.checks || []).map((check) => ({
+    key: check.key,
+    expected: getExpectedTraceValue(check.key, intent.expect || {}),
+    actual: getActualTraceValue(check, scoreData, messages, intent, secrets),
+    method: check.method,
+    status: check.status,
+    reason: redactSensitiveText(check.details, secrets)
+  }));
+}
+
 async function runOneIntent(intent, context) {
   const startedAt = performance.now();
   const messages = [makeUserMessage(intent.text)];
+  const trace = createIntentTrace(intent);
+  appendTraceUserMessage(trace, intent.text, 'initial');
   const conversationId = `eval-${randomUUID()}`;
   const usageRecords = [];
   const reachedToolCallIds = new Set();
@@ -1241,6 +1377,13 @@ async function runOneIntent(intent, context) {
       pendingOrderApprovalToken = undefined;
       chatLatencyMs += response.latencyMs || 0;
       if (response.usage) mergeUsage(usageRecords, response.usage);
+      for (const secret of appendTraceResponse(
+        trace,
+        response,
+        [...sensitiveValues]
+      )) {
+        sensitiveValues.add(secret);
+      }
       recordToolTrace(
         response.chunks || [],
         response.message,
@@ -1304,6 +1447,11 @@ async function runOneIntent(intent, context) {
             ...context
           });
           sensitiveValues.add(approvalToken);
+          appendTraceEvent(trace, {
+            type: 'simulated_button_approval',
+            approved: true,
+            amount: preview.output.total
+          });
           setApprovalResponse(messages, pending);
           pendingOrderApprovalToken = approvalToken;
           buttonApprovals.push({
@@ -1319,6 +1467,12 @@ async function runOneIntent(intent, context) {
         !clarificationAnswered &&
         isClarifyingQuestion(response.message)
       ) {
+        appendTraceUserMessage(
+          trace,
+          GENERIC_CLARIFICATION_REPLY,
+          'generic_clarification',
+          [...sensitiveValues]
+        );
         messages.push(makeUserMessage(GENERIC_CLARIFICATION_REPLY));
         clarificationAnswered = true;
         continue;
@@ -1332,6 +1486,9 @@ async function runOneIntent(intent, context) {
           typeof event.output?.confirmationId === 'string'
       );
       if (hasPreview && !confirmationAnswered) {
+        appendTraceUserMessage(trace, 'Confirm', 'confirmation', [
+          ...sensitiveValues
+        ]);
         messages.push(makeUserMessage('Confirm'));
         confirmationAnswered = true;
         continue;
@@ -1360,6 +1517,23 @@ async function runOneIntent(intent, context) {
     }
   }
 
+  const traceChecks = createTraceChecks(
+    score,
+    scoreData,
+    messages,
+    intent,
+    [...sensitiveValues]
+  );
+  trace.checks = traceChecks;
+  setTraceFinalState(
+    trace,
+    {
+      cart: scoreData?.cart,
+      orders: scoreData?.orders || []
+    },
+    [...sensitiveValues]
+  );
+
   const cost = estimateRunUsageCost(usageRecords, {
     billingTier: context.billingTier,
     expectedUsageRecords: successfulChatResponses
@@ -1386,7 +1560,7 @@ async function runOneIntent(intent, context) {
           secrets: [token, pendingOrderApprovalToken]
         })
       : undefined;
-  return {
+  const result = {
     id: intent.id,
     intentHash: createHash('sha256')
       .update(JSON.stringify(intent))
@@ -1427,6 +1601,18 @@ async function runOneIntent(intent, context) {
     checks: score?.checks || [],
     violations: score?.violations || []
   };
+  const diagnosis = classifyFailure({ intent, result, trace });
+  if (status !== 'completed' || result.success === false) {
+    trace.firstWrongStep = diagnosis.firstWrongStep;
+    trace.diagnosis = {
+      classification: diagnosis.classification,
+      reason: diagnosis.reason,
+      ...(diagnosis.rule ? { rule: diagnosis.rule } : {}),
+      ...(diagnosis.toolError ? { toolError: diagnosis.toolError } : {}),
+      evidenceLevel: diagnosis.evidenceLevel
+    };
+  }
+  return { result, trace };
 }
 
 export async function runEvaluation({
@@ -1435,6 +1621,7 @@ export async function runEvaluation({
   limit = null,
   baseUrl = process.env.EVAL_BASE_URL || DEFAULT_BASE_URL,
   resultsPath = fileURLToPath(RESULTS_URL),
+  tracesPath = join(dirname(resultsPath), 'traces'),
   summaryPath = fileURLToPath(SUMMARY_URL),
   billingTier = process.env.EVAL_BILLING_TIER || 'unknown',
   database,
@@ -1442,6 +1629,8 @@ export async function runEvaluation({
   requestIntervalMs = DEFAULT_REQUEST_INTERVAL_MS,
   intentDelayMs = getIntentDelaySetting(),
   retryErrors = false,
+  rerunFailed = false,
+  force = false,
   maxRetries = DEFAULT_HTTP_RETRIES,
   rateLimitRetries = DEFAULT_RATE_LIMIT_RETRIES,
   httpTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
@@ -1484,15 +1673,28 @@ export async function runEvaluation({
     const intentHash = createHash('sha256')
       .update(JSON.stringify(intent))
       .digest('hex');
-    if (
+    if (!force && (retryErrors || rerunFailed)) {
+      const eligible =
+        (retryErrors && previousResult?.status === 'errored') ||
+        (rerunFailed && previousResult?.success === false);
+      if (!eligible) continue;
+    } else if (
+      !force &&
       previousResult?.status === 'completed' &&
       previousResult.intentHash === intentHash
     ) {
       continue;
     }
-    if (retryErrors && previousResult?.status !== 'errored') continue;
     await paceBetweenIntents();
-    const result = await runOneIntent(intent, baseContext);
+    const { result, trace } = await runOneIntent(intent, baseContext);
+    await writeIntentTrace(trace, tracesPath);
+    if (previousResult) {
+      const { history, ...previousRecord } = previousResult;
+      result.history = [
+        ...(Array.isArray(history) ? history : []),
+        previousRecord
+      ];
+    }
     resultsById.set(key, result);
     const results = [...resultsById.values()];
     const report = await persistResults(
@@ -1514,11 +1716,15 @@ function createRealDatabaseStore() {
 
 function printHelp() {
   return [
-    'Usage: npm run eval -- -- [--ids 1,2,hi-1] [--limit N] [--retry-errors]',
+    'Usage: npm run eval -- -- [--ids 1,2,hi-1] [--limit N] [--retry-errors] [--rerun-failed] [--force]',
     '  --results PATH       Resume from/write results JSON (default evals/results.json)',
     '  --summary PATH       Write Markdown table (default evals/summary.md)',
+    '  --traces PATH        Write per-intent JSON/Markdown traces (default evals/traces/)',
     '  --billing-tier TIER  free, paid, or unknown (default unknown)',
     '  --retry-errors       Run only errored intents in the existing results file',
+    '  --rerun-failed       Run only intents with saved success=false results',
+    '  --force              Rerun every selected intent; overrides rerun filters',
+    '  Previous result records are retained in the replacement record history array.',
     'EVAL_DELAY_MS controls the delay between intents (default 8000ms).',
     'Requires a running Twiggy server, MONGODB_URI in the environment, and valid server-side chat configuration.',
     'This runner calls POST /api/eval/token and POST /api/chat; it does not call the model provider directly.'

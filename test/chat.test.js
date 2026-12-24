@@ -440,6 +440,9 @@ test('evaluation requests receive model usage metadata from the fake model strea
   const finish = events.find((event) => event.type === 'finish');
   assert.deepEqual(finish?.messageMetadata.twiggyEval, {
     modelName: model.modelId,
+    agentStepCount: 1,
+    agentMaxSteps: 12,
+    stepLimitReached: false,
     inputTokens: 3,
     outputTokens: 5,
     totalTokens: 8,
