@@ -14,6 +14,7 @@ import {
   CHAT_SYSTEM_PROMPT,
   CHAT_TIMEOUT_MS,
   FIRST_OUTPUT_TIMEOUT_MS,
+  MAX_AGENT_STEPS,
   createChatRouter
 } from '../src/routes/chat.js';
 import { hashToken } from '../src/services/auth.js';
@@ -158,6 +159,7 @@ function createChatApp({
   waitBeforeRetry,
   firstOutputTimeoutMs,
   timeoutMs,
+  maxSteps,
   orderApprovalStore,
   placeOrderService
 }) {
@@ -200,6 +202,7 @@ function createChatApp({
     chatOptions.firstOutputTimeoutMs = firstOutputTimeoutMs;
   }
   if (timeoutMs !== undefined) chatOptions.timeoutMs = timeoutMs;
+  if (maxSteps !== undefined) chatOptions.maxSteps = maxSteps;
   app.use('/api/chat', createChatRouter(chatOptions));
   return app;
 }
@@ -396,6 +399,18 @@ test('authenticated chat streams mocked model text', async (t) => {
   assert.match(response.text, /text-delta/);
   assert.match(response.text, /Here are a few options/);
   assert.equal(model.doStreamCalls.length, 1);
+  const prompt = model.doStreamCalls[0].prompt
+    .find((message) => message.role === 'system')
+    .content;
+  assert.match(prompt, /"city":"Bengaluru"/);
+  assert.match(prompt, /"diet":"veg"/);
+  assert.match(prompt, /"allergens":\[\]/);
+  assert.match(prompt, /"budget":500/);
+  assert.match(
+    prompt,
+    /relax exactly one non-safety filter, say which filter changed, and retry once/i
+  );
+  assert.doesNotMatch(prompt, /chat@example\.test|chat-test-token/);
   assert.deepEqual(model.doStreamCalls[0].providerOptions, {
     google: { thinkingConfig: { thinkingLevel: 'low' } }
   });
@@ -1520,7 +1535,8 @@ test('a signed approval cannot be replayed after its first placement', async (t)
   assert.equal(placeOrderCalls, 1);
 });
 
-test('chat stops after six model/tool steps in one message', async (t) => {
+test('chat uses CHAT_MAX_STEPS and keeps a final summary step available', async (t) => {
+  assert.equal(MAX_AGENT_STEPS, 12);
   let viewCartCalls = 0;
   const mcpUrl = await startMcpServer(t, {
     viewCartService: async (userId) => {
@@ -1528,18 +1544,119 @@ test('chat stops after six model/tool steps in one message', async (t) => {
       return createCart(userId);
     }
   });
+  let modelCall = 0;
   const model = new MockLanguageModelV3({
-    doStream: async () =>
-      createStream([toolCallChunk('view_cart', {})], 'tool-calls')
+    doStream: async () => {
+      modelCall += 1;
+      return modelCall <= 2
+        ? createStream([toolCallChunk('view_cart', {})], 'tool-calls')
+        : createStream(textChunks('I checked your cart.'))
+    }
+  });
+  const previousMaxSteps = process.env.CHAT_MAX_STEPS;
+  process.env.CHAT_MAX_STEPS = '2';
+  try {
+    const response = await request(createChatApp({ mcpUrl, model }))
+      .post('/api/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send(uiChatRequest([userMessage('Keep checking my cart.')]));
+
+    assert.equal(response.status, 200);
+    assert.equal(model.doStreamCalls.length, 3);
+    assert.equal(viewCartCalls, 2);
+    assert.match(response.text, /I checked your cart/);
+  } finally {
+    if (previousMaxSteps === undefined) {
+      delete process.env.CHAT_MAX_STEPS;
+    } else {
+      process.env.CHAT_MAX_STEPS = previousMaxSteps;
+    }
+  }
+});
+
+test('chat requests a final summary when tool use ends without text', async (t) => {
+  const mcpUrl = await startMcpServer(t, {
+    viewCartService: async (userId) =>
+      createCart(userId, [
+        {
+          dishId: 'D0001',
+          name: 'Paneer Roll',
+          quantity: 1,
+          unitPrice: 180,
+          lineTotal: 180
+        }
+      ])
+  });
+  let modelCall = 0;
+  const model = new MockLanguageModelV3({
+    doStream: async () => {
+      modelCall += 1;
+      if (modelCall === 1) {
+        return createStream([toolCallChunk('view_cart', {})], 'tool-calls');
+      }
+      if (modelCall === 2) {
+        return createStream([
+          { type: 'reasoning-start', id: 'reasoning' },
+          {
+            type: 'reasoning-delta',
+            id: 'reasoning',
+            delta: 'The cart result is ready.'
+          },
+          { type: 'reasoning-end', id: 'reasoning' }
+        ]);
+      }
+      return createStream(textChunks('Your cart has one Paneer Roll for ₹180.'));
+    }
   });
   const response = await request(createChatApp({ mcpUrl, model }))
     .post('/api/chat')
     .set('Authorization', `Bearer ${token}`)
-    .send(uiChatRequest([userMessage('Keep checking my cart.')]));
+    .send(uiChatRequest([userMessage('What is in my cart?')]));
 
   assert.equal(response.status, 200);
-  assert.equal(model.doStreamCalls.length, 6);
-  assert.equal(viewCartCalls, 6);
+  assert.equal(model.doStreamCalls.length, 3);
+  assert.match(response.text, /Your cart has one Paneer Roll for/);
+  const summaryPrompt = model.doStreamCalls[2].prompt;
+  assert.match(
+    summaryPrompt.find((message) => message.role === 'system').content,
+    /Summarize the actual available results/
+  );
+  assert.match(JSON.stringify(summaryPrompt), /Paneer Roll/);
+});
+
+test('chat emits a text fallback when the final summary is empty', async (t) => {
+  const mcpUrl = await startMcpServer(t, {
+    viewCartService: async (userId) => createCart(userId)
+  });
+  let modelCall = 0;
+  const model = new MockLanguageModelV3({
+    doStream: async () => {
+      modelCall += 1;
+      if (modelCall === 1) {
+        return createStream([toolCallChunk('view_cart', {})], 'tool-calls');
+      }
+      return createStream([
+        { type: 'reasoning-start', id: `reasoning-${modelCall}` },
+        {
+          type: 'reasoning-delta',
+          id: `reasoning-${modelCall}`,
+          delta: 'No user-facing text.'
+        },
+        { type: 'reasoning-end', id: `reasoning-${modelCall}` }
+      ]);
+    }
+  });
+  const response = await request(createChatApp({ mcpUrl, model }))
+    .post('/api/chat')
+    .set('Authorization', `Bearer ${token}`)
+    .send(uiChatRequest([userMessage('What is in my cart?')]));
+
+  assert.equal(response.status, 200);
+  assert.equal(model.doStreamCalls.length, 3);
+  assert.match(
+    response.text,
+    /I couldn't produce a summary of the results\. Please try again\./
+  );
 });
 
 test('chat rejects requests without an authenticated user', async (t) => {
