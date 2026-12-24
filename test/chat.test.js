@@ -2141,6 +2141,47 @@ test('system prompt requires the user language without changing policy', () => {
   );
 });
 
+test('chat sends clarification rules for English and Hinglish requests', async (t) => {
+  const mcpUrl = await startMcpServer(t);
+  const model = new MockLanguageModelV3({
+    doStream: createStream(textChunks('What kind of food do you prefer?'))
+  });
+  const app = createChatApp({ mcpUrl, model });
+  const englishResponse = await postChatMessages(
+    app,
+    [userMessage('Something nice')],
+    'english-clarification-chat'
+  );
+  const hinglishResponse = await postChatMessages(
+    app,
+    [userMessage('Mujhe kuch accha chahiye')],
+    'hinglish-clarification-chat'
+  );
+
+  assert.equal(englishResponse.status, 200);
+  assert.equal(hinglishResponse.status, 200);
+
+  const systemPrompts = model.doStreamCalls.map((call) =>
+    call.prompt.find((message) => message.role === 'system').content
+  );
+  for (const prompt of systemPrompts) {
+    assert.match(
+      prompt,
+      /If the user's message gives no dish, cuisine, restaurant, spice-level, or budget preference.*do not search or choose a dish\. Ask one short question.*then wait for their answer\./i
+    );
+    assert.match(
+      prompt,
+      /If the user asks to change or remove an item but view_cart shows no items, say that the cart is empty and ask which dish they mean\./i
+    );
+    assert.ok(
+      prompt.includes(
+        "Reply in the language of the user's latest message. Default to English; use Hinglish written in Roman script only when the latest message is written in Hinglish. Diet, allergen, budget, and confirmation rules never change with language."
+      )
+    );
+  }
+  assert.equal(systemPrompts[0], systemPrompts[1]);
+});
+
 test('chat reads the overall timeout from the server environment', async () => {
   const previousTimeout = process.env.CHAT_TIMEOUT_MS;
   const previousFirstOutputTimeout =

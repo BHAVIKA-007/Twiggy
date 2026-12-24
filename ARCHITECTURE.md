@@ -64,7 +64,7 @@ An empty model step is logged as a content-free event containing only its step n
 
 ### Ask versus act
 
-The model may ask at most one clarifying question, and only when a missing detail could change the restaurant, dish, quantity, or order. When the request and profile provide enough information, it should search the profile city (unless the user names another), choose from suitable results, add the best option, and show a preview. It must not repeat a search after a suitable result is available. The preview question is a separate confirmation step; the server, not the model's wording, decides whether placement is authorized.
+If the user's message gives no dish, cuisine, restaurant, spice level, or budget preference, the model asks one short preference question and waits instead of searching or choosing for them; the profile's default budget alone does not count. If the user asks to change or remove an item but the cart is empty, the model says so and asks which dish they mean before changing anything. For clear requests, the model acts and states necessary assumptions; otherwise, it may ask at most one clarifying question when a missing detail could change the restaurant, dish, quantity, or order. When the request and profile provide enough information, it should search the profile city (unless the user names another), choose from suitable results, add the best option, and show a preview. It must not repeat a search after a suitable result is available. The preview question is a separate confirmation step; the server, not the model's wording, decides whether placement is authorized.
 
 ### Guardrails and enforcement
 

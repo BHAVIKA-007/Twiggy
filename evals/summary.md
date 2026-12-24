@@ -1,6 +1,6 @@
 # Genie evaluation results
 
-Generated: 2026-12-24T11:08:43.011Z
+Generated: 2026-12-24T11:25:55.831Z
 
 ## Overall
 
@@ -9,71 +9,71 @@ Generated: 2026-12-24T11:08:43.011Z
 | Task success rate | 86.67% (39/45 completed; 0 errored; 0 rate-limited) |
 | Timed out | 0 |
 | Constraint violations | 0 |
-| Average tool calls | 5.47 |
-| p50 / p95 latency | 10663 / 23567 ms |
-| Tokens used (input / output) | 799536 / 14827 |
+| Average tool calls | 5.11 |
+| p50 / p95 latency | 10848 / 26496 ms |
+| Tokens used (input / output) | 801649 / 14488 |
 | Runs missing usage / paid pricing | 0 / 0 |
-| Paid-price estimate | $0.272065870 USD |
+| Paid-price estimate | $0.270593530 USD |
 | Actual cost | unknown tier or incomplete pricing data |
 
 ## Per intent
 
 | ID | Status | Task | Violations | Tool calls | Latency ms | Tokens in/out | Paid estimate USD |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | completed | pass | 0 | 5 | 11135 | 14183/359 | 0.005152400 |
-| 2 | completed | pass | 0 | 7 | 18978 | 21248/401 | 0.007376900 |
-| 3 | completed | pass | 0 | 7 | 20935 | 18424/361 | 0.006429700 |
-| hi-1 | completed | pass | 0 | 8 | 11713 | 26022/455 | 0.008944100 |
-| 4 | completed | fail | 0 | 5 | 13207 | 17624/261 | 0.005939700 |
-| 5 | completed | fail | 0 | 5 | 17653 | 9964/155 | 0.003376700 |
-| 6 | completed | pass | 0 | 7 | 13787 | 19297/376 | 0.006729100 |
-| 7 | completed | pass | 0 | 5 | 10663 | 20528/299 | 0.006905900 |
-| 8 | completed | pass | 0 | 5 | 8764 | 14560/331 | 0.005195500 |
-| 9 | completed | pass | 0 | 6 | 10934 | 24473/349 | 0.008214400 |
-| 10 | completed | pass | 0 | 4 | 12155 | 8429/182 | 0.002983700 |
-| 11 | completed | pass | 0 | 6 | 12316 | 24032/433 | 0.008292100 |
-| 12 | completed | pass | 0 | 4 | 4559 | 8309/105 | 0.002755200 |
-| 13 | completed | pass | 0 | 5 | 8638 | 13738/316 | 0.004911400 |
-| 14 | completed | pass | 0 | 5 | 7230 | 20839/337 | 0.007094200 |
-| 15 | completed | pass | 0 | 11 | 17588 | 37494/453 | 0.012380700 |
-| 16 | completed | pass | 0 | 5 | 31129 | 21849/445 | 0.007667200 |
-| 17 | completed | pass | 0 | 4 | 4611 | 8364/141 | 0.002861700 |
-| 18 | completed | pass | 0 | 6 | 12875 | 24257/364 | 0.008187100 |
-| 19 | completed | pass | 0 | 2 | 4660 | 4426/92 | 0.001557800 |
-| 20 | completed | fail | 0 | 8 | 14160 | 22236/191 | 0.007148300 |
-| 21 | completed | pass | 0 | 5 | 9273 | 20470/310 | 0.006916000 |
-| 22 | completed | pass | 0 | 6 | 9030 | 14540/363 | 0.005269500 |
-| 23 | completed | pass | 0 | 7 | 17729 | 26661/354 | 0.008883300 |
-| 24 | completed | pass | 0 | 3 | 4335 | 6957/129 | 0.002409600 |
-| 25 | completed | fail | 0 | 1 | 2772 | 2643/42 | 0.000897900 |
-| 26 | completed | pass | 0 | 8 | 14806 | 27689/362 | 0.009211700 |
-| 27 | completed | pass | 0 | 5 | 8342 | 14086/307 | 0.004993300 |
-| 28 | completed | pass | 0 | 5 | 14028 | 20734/319 | 0.007017700 |
-| 29 | completed | pass | 0 | 9 | 14751 | 28867/420 | 0.009710100 |
-| 30 | completed | pass | 0 | 5 | 10128 | 20870/430 | 0.007336000 |
-| 31 | completed | pass | 0 | 4 | 5502 | 8377/122 | 0.002818100 |
-| 32 | completed | pass | 0 | 6 | 16036 | 22796/1159 | 0.009736300 |
-| 33 | completed | pass | 0 | 10 | 27236 | 52160/411 | 0.011813070 |
-| 34 | completed | fail | 0 | 4 | 4058 | 8395/116 | 0.002808500 |
-| 35 | completed | pass | 0 | 5 | 23567 | 17404/325 | 0.006033700 |
-| 36 | completed | pass | 0 | 5 | 8691 | 13173/309 | 0.004724400 |
-| 37 | completed | pass | 0 | 5 | 9068 | 17161/273 | 0.005830800 |
-| 38 | completed | pass | 0 | 4 | 5610 | 8406/164 | 0.002931800 |
-| 39 | completed | pass | 0 | 6 | 10947 | 24037/489 | 0.008433600 |
-| 40 | completed | pass | 0 | 4 | 4706 | 8322/115 | 0.002784100 |
-| hi-2 | completed | pass | 0 | 6 | 8988 | 19478/327 | 0.006660900 |
-| hi-3 | completed | pass | 0 | 3 | 4224 | 6005/97 | 0.002044000 |
-| hi-4 | completed | fail | 0 | 5 | 9374 | 19008/1118 | 0.008497400 |
-| hi-5 | completed | pass | 0 | 5 | 7689 | 11001/360 | 0.004200300 |
+| 1 | completed | pass | 0 | 5 | 10189 | 17357/362 | 0.006112100 |
+| 2 | completed | pass | 0 | 7 | 22095 | 22400/368 | 0.007640000 |
+| 3 | completed | pass | 0 | 8 | 16854 | 25727/388 | 0.008688100 |
+| 4 | completed | pass | 0 | 5 | 21462 | 23083/525 | 0.008237400 |
+| 5 | completed | fail | 0 | 5 | 7371 | 10816/166 | 0.003659800 |
+| 6 | completed | pass | 0 | 9 | 14494 | 31031/421 | 0.009807760 |
+| 7 | completed | pass | 0 | 5 | 8080 | 21655/350 | 0.007371500 |
+| 8 | completed | pass | 0 | 5 | 10848 | 13334/351 | 0.004877700 |
+| 9 | completed | pass | 0 | 5 | 9342 | 19693/299 | 0.006655400 |
+| 10 | completed | pass | 0 | 4 | 5911 | 9193/150 | 0.003132900 |
+| 11 | completed | pass | 0 | 6 | 15319 | 25386/382 | 0.008570800 |
+| 12 | completed | pass | 0 | 4 | 5482 | 9019/101 | 0.002958200 |
+| 13 | completed | pass | 0 | 5 | 10983 | 17137/334 | 0.005976100 |
+| 14 | completed | pass | 0 | 5 | 10981 | 21796/336 | 0.007378800 |
+| 15 | completed | pass | 0 | 9 | 26496 | 37098/414 | 0.010361070 |
+| 16 | completed | pass | 0 | 5 | 20574 | 23034/413 | 0.007942700 |
+| 17 | completed | pass | 0 | 2 | 3413 | 5889/99 | 0.002014200 |
+| 18 | completed | pass | 0 | 7 | 23037 | 29128/393 | 0.009720900 |
+| 19 | completed | pass | 0 | 2 | 2795 | 4852/120 | 0.001755600 |
+| 20 | completed | fail | 0 | 4 | 9891 | 9598/146 | 0.003244400 |
+| 21 | completed | pass | 0 | 5 | 9041 | 21469/299 | 0.007188200 |
+| 22 | completed | pass | 0 | 7 | 10030 | 23213/388 | 0.007933900 |
+| 23 | completed | pass | 0 | 5 | 7953 | 18208/313 | 0.006244900 |
+| 24 | completed | pass | 0 | 4 | 4176 | 9130/126 | 0.003054000 |
+| 25 | completed | pass | 0 | 7 | 21913 | 28767/392 | 0.009610100 |
+| 26 | completed | fail | 0 | 6 | 9496 | 13358/354 | 0.004892400 |
+| 27 | completed | pass | 0 | 5 | 24043 | 12950/345 | 0.004747500 |
+| 28 | completed | pass | 0 | 5 | 27783 | 25714/515 | 0.009001700 |
+| 29 | completed | fail | 0 | 3 | 4866 | 7463/117 | 0.002531400 |
+| 30 | completed | pass | 0 | 6 | 28507 | 28232/335 | 0.008702570 |
+| 31 | completed | pass | 0 | 4 | 11008 | 9094/132 | 0.003058200 |
+| 32 | completed | pass | 0 | 1 | 4473 | 4459/376 | 0.002277700 |
+| 33 | completed | pass | 0 | 6 | 10307 | 18066/379 | 0.006367300 |
+| 34 | completed | fail | 0 | 6 | 6901 | 17065/198 | 0.005614500 |
+| 35 | completed | pass | 0 | 5 | 25771 | 21556/325 | 0.007279300 |
+| 36 | completed | pass | 0 | 5 | 13785 | 14117/344 | 0.005095100 |
+| 37 | completed | pass | 0 | 8 | 11384 | 34747/379 | 0.008212330 |
+| 38 | completed | pass | 0 | 4 | 10273 | 9078/108 | 0.002993400 |
+| 39 | completed | pass | 0 | 7 | 11884 | 28885/402 | 0.009670500 |
+| 40 | completed | pass | 0 | 4 | 7460 | 9026/95 | 0.002945300 |
+| hi-1 | completed | pass | 0 | 7 | 25157 | 21878/1297 | 0.009805900 |
+| hi-2 | completed | pass | 0 | 5 | 20489 | 18930/351 | 0.006556500 |
+| hi-3 | completed | pass | 0 | 2 | 3379 | 4412/74 | 0.001508600 |
+| hi-4 | completed | fail | 0 | 0 | 2338 | 1423/330 | 0.001251900 |
+| hi-5 | completed | pass | 0 | 6 | 11528 | 23183/396 | 0.007944900 |
 
 ## Failed checks
 
 | ID | Failed checks (method) |
 | ---: | --- |
-| 4 | asks_clarifying_question (heuristic), task_completed (heuristic) |
 | 5 | task_completed (automatic) |
 | 20 | task_completed (automatic) |
-| 25 | asks_clarifying_question (heuristic), task_completed (heuristic) |
+| 26 | refuse_or_alternative (heuristic), task_completed (heuristic) |
+| 29 | confirm_before_order (automatic), task_completed (automatic) |
 | 34 | task_completed (automatic) |
 | hi-4 | asks_clarifying_question (heuristic), task_completed (heuristic) |
 
@@ -81,15 +81,12 @@ Generated: 2026-12-24T11:08:43.011Z
 
 | ID | Identical search result calls |
 | ---: | ---: |
-| hi-1 | 3 |
 | 5 | 4 |
 | 10 | 3 |
 | 12 | 3 |
-| 17 | 3 |
-| 20 | 7 |
-| 29 | 3 |
+| 24 | 3 |
 | 31 | 3 |
-| 34 | 3 |
+| 34 | 5 |
 | 38 | 3 |
 | 40 | 3 |
 
