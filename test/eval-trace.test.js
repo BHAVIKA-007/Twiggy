@@ -12,7 +12,7 @@ import {
   writeIntentTrace
 } from '../evals/trace.js';
 
-test('trace writer preserves the ordered diagnosis while removing descriptions and secrets', async () => {
+test('trace writer preserves ordered events while removing descriptions and secrets', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'twiggy-eval-trace-writer-'));
   const intent = {
     id: 'preview-fixture',
@@ -197,13 +197,6 @@ test('trace writer preserves the ordered diagnosis while removing descriptions a
         reason: 'No persisted order.'
       }
     ];
-    trace.firstWrongStep = {
-      step: 5,
-      event: 'tool_result',
-      classification: 'never_reached_preview',
-      reason: 'The flow did not place the order.'
-    };
-
     const paths = await writeIntentTrace(trace, directory);
     assert.deepEqual(paths, tracePaths(directory, 'preview-fixture'));
     const json = await readFile(paths.jsonPath, 'utf8');
@@ -220,7 +213,6 @@ test('trace writer preserves the ordered diagnosis while removing descriptions a
     assert.match(json, /"exclude_allergens": \[\s+"peanut",\s+"egg"\s+\]/);
     assert.match(json, /"allergens": \[\s+"peanut",\s+"sesame"\s+\]/);
     assert.match(json, /"allergens": \[\s+"peanut"\s+\]/);
-    assert.match(markdown, /First step where the flow went wrong/);
     assert.match(markdown, /Expected/);
     assert.doesNotMatch(
       serialized,

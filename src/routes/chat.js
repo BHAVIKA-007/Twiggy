@@ -19,10 +19,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import User from '../models/user.js';
 import { createAuthMiddleware } from '../services/auth.js';
-import {
-  buildFallbackReply,
-  createReplayStep
-} from '../services/chat-diagnostics.js';
+import { buildFallbackReply } from '../services/chat-diagnostics.js';
 import { placeOrder } from '../services/order.js';
 import {
   chatOrderApprovalStore,
@@ -30,8 +27,8 @@ import {
   verifyOrderAuthorization
 } from '../services/chat-order-approval.js';
 
-export const CHAT_MODEL = 'gemini-3.8-flash';
-export const DEFAULT_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+export const CHAT_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_FALLBACK_MODEL = 'gemini-3.8-flash';
 export const MAX_AGENT_STEPS = 12;
 export const CHAT_TIMEOUT_MS = 90_000;
 export const FIRST_OUTPUT_TIMEOUT_MS = 10_000;
@@ -1121,8 +1118,6 @@ export function createChatRouter(options = {}) {
     let clientDisconnected = false;
     const evaluationMetricsRequested =
       request.get('x-twiggy-eval-metrics') === '1';
-    const replayMetricsRequested =
-      request.get('x-twiggy-replay-metrics') === '1';
     const abortForDisconnect = () => {
       clientDisconnected = true;
       timeout?.cancel(new Error('Chat client disconnected'));
@@ -1717,8 +1712,6 @@ export function createChatRouter(options = {}) {
             let finishReason = initialFinishReason;
             let finalText = text;
             let fallbackReply = false;
-            const replaySteps = [];
-            let finalReplayMessages = [];
             const stepLimitReached =
               !text.trim() &&
               steps.length >= maxSteps &&
@@ -1728,28 +1721,6 @@ export function createChatRouter(options = {}) {
             const usages = [];
             if (evaluationMetricsRequested) {
               usages.push(await result.totalUsage);
-            }
-            if (replayMetricsRequested) {
-              const fallback = {
-                system: systemPrompt,
-                messages: modelMessages,
-                modelFacingToolResults,
-                tools: Object.entries(agentTools).map(([name, tool]) => ({
-                  name,
-                  description: tool.description || '',
-                  parameters: tool.inputSchema?.jsonSchema || {}
-                }))
-              };
-              for (const step of steps) {
-                const replayStep = createReplayStep(
-                  step,
-                  replaySteps.length + 1,
-                  fallback
-                );
-                finalReplayMessages = replayStep.finalStepMessages;
-                delete replayStep.finalStepMessages;
-                replaySteps.push(replayStep);
-              }
             }
 
             if (!text.trim() && finishReason !== 'error' && !modelStreamFailed) {
@@ -1787,28 +1758,6 @@ export function createChatRouter(options = {}) {
               if (evaluationMetricsRequested) {
                 usages.push(await summaryResult.totalUsage);
               }
-              if (replayMetricsRequested) {
-                const fallback = {
-                  system: summarySystemPrompt,
-                  messages: summaryMessages,
-                  modelFacingToolResults,
-                  tools: Object.entries(agentTools).map(([name, tool]) => ({
-                    name,
-                    description: tool.description || '',
-                    parameters: tool.inputSchema?.jsonSchema || {}
-                  }))
-                };
-                for (const step of await summaryResult.steps) {
-                  const replayStep = createReplayStep(
-                    step,
-                    replaySteps.length + 1,
-                    fallback
-                  );
-                  finalReplayMessages = replayStep.finalStepMessages;
-                  delete replayStep.finalStepMessages;
-                  replaySteps.push(replayStep);
-                }
-              }
             }
 
             if (!finalText.trim()) {
@@ -1838,27 +1787,18 @@ export function createChatRouter(options = {}) {
             }
 
             const finish = { type: 'finish', finishReason };
-            if (evaluationMetricsRequested || replayMetricsRequested) {
-              const metadata = {};
-              if (evaluationMetricsRequested) {
-                const usage = combineUsage(usages);
-                metadata.twiggyEval = {
+            if (evaluationMetricsRequested) {
+              const usage = combineUsage(usages);
+              finish.messageMetadata = {
+                twiggyEval: {
                   modelName: getModelName(retryingModel),
                   agentStepCount: steps.length,
                   agentMaxSteps: maxSteps,
                   stepLimitReached,
                   fallbackReply,
                   ...usage
-                };
-              }
-              if (replayMetricsRequested) {
-                metadata.twiggyReplay = {
-                  steps: replaySteps,
-                  finalStepMessages: finalReplayMessages,
-                  fallbackReply
-                };
-              }
-              finish.messageMetadata = metadata;
+                }
+              };
             }
             writer.write(finish);
           }

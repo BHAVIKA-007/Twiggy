@@ -24,7 +24,7 @@ The Genie human-confirmation gate is a chat feature, enforced by the server rath
 
 When `NODE_ENV=development`, invalid chat requests return and log sanitized validation issues and request structure only. Chat failures are logged with the error class, available HTTP status, category, model name when applicable, and a fixed sanitized message; the UI receives only the category. Categories distinguish missing/invalid Gemini keys, unknown models, rate limits/quotas, provider unavailability, MCP connection failures, tool errors, Gemini tool-schema rejection, and the configured overall `chat_timeout`. The model's first output must arrive within 10 seconds on every model step; otherwise that attempt is aborted and treated as provider unavailability. On provider HTTP 503 / `ServiceUnavailable` or first-output timeout, the route retries once after one second. If it remains unavailable before model output starts, the route tries the fallback model; it never switches models after output begins. A 429 rate-limit error before output may retry once with the next configured API key; that key is skipped for 60 seconds. Keys rotate between requests, and logs contain only the selected key index, category, and model name, never key material. Chat requests set Google's thinking level to `low` and reply in the language of the latest user message, defaulting to English; Roman-script Hinglish is used only when the latest message is Hinglish. Diet, allergen, budget, and confirmation rules never change with language. The system prompt receives only the authenticated user's city, diet, allergens, and budget. It directs searches to the profile city unless the user names another, uses the search query for named dishes, presents returned restaurants, retries once after relaxing one non-safety filter when needed, and prohibits repeating a suitable search: choose the highest-rated suitable restaurant, then its lowest-priced dish within the user's limits, add it to the cart, and preview it unless one necessary clarification is needed. The agent gets up to `CHAT_MAX_STEPS` model/tool steps; if tool use completes without user-facing text, it gets one additional no-tools summary step. Search results are compacted only in the model-facing tool context to at most 10 restaurants and 3 dishes each, as one line per dish with required restaurant/dish details and no descriptions (maximum 12,000 characters); MCP and UI tool results remain unchanged. In MCP automatic-schema mode, the client returns a `CallToolResult` wrapper: search projection unwraps `structuredContent` (with a text-content fallback), while other tools use the SDK's default content conversion. MCP error messages are returned to the model as tool errors; user-facing error details remain redacted. Content-free timing logs report MCP connection time, model retry/fallback category and name, time to first model output, each tool-call duration, approximate input tokens per request, and total duration. API keys, bearer tokens, user messages, tool inputs/outputs, and full request bodies are never logged. Keep `NODE_ENV=production` in production to retain generic error responses.
 
-The primary model defaults to **Gemini 3.8 Flash** (`gemini-3.8-flash`), which supports function calling; override it with `GEMINI_MODEL`. Its published maximum context is 1,048,576 input tokens and 65,536 output tokens. Google lists free-tier input/output token pricing for this model; actual RPM/TPM/RPD quotas depend on the Google project/account and are shown in AI Studio rather than being a universal fixed quota. The fallback defaults to **Gemini 3.5 Flash-Lite** (`gemini-3.5-flash-lite`), which Google lists as supporting function calling and free-tier input/output. Override it with `GEMINI_FALLBACK_MODEL` if needed. Free-tier prompts may be used by Google to improve its products; review the model's current terms before sending sensitive information.
+The primary model defaults to **Gemini 3.5 Flash-Lite** (`gemini-3.5-flash-lite`), which supports function calling; override it with `GEMINI_MODEL`. The fallback defaults to **Gemini 3.8 Flash** (`gemini-3.8-flash`), which supports function calling; override it with `GEMINI_FALLBACK_MODEL`. Its published maximum context is 1,048,576 input tokens and 65,536 output tokens. Google lists free-tier input/output token pricing for Gemini 3.8 Flash; actual RPM/TPM/RPD quotas depend on the Google project/account and are shown in AI Studio rather than being a universal fixed quota. Free-tier prompts may be used by Google to improve its products; review the model's current terms before sending sensitive information.
 
 If a model step ends without text or tool calls, the server logs only its step number, finish reason, and provider metadata keys. If tool use and the separate no-tools summary step both produce no user-facing text, chat sends a deterministic fallback from the latest search/cart result (up to three named options with prices and ETAs where available) and asks what to order. The evaluator marks that response as `fallback_reply` and always scores it as a model failure.
 
@@ -34,7 +34,7 @@ Set `GOOGLE_GENERATIVE_AI_API_KEY` from Google AI Studio, or provide multiple co
 node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 ```
 
-`MCP_URL` is optional; by default the chat agent uses `http://127.0.0.1:<PORT>/mcp`. `GEMINI_MODEL` is optional; its default is `gemini-3.8-flash`. `GEMINI_FALLBACK_MODEL` is optional; its default is `gemini-3.5-flash-lite`. `CHAT_TIMEOUT_MS` sets the overall request deadline (default `90000` ms); `CHAT_FIRST_OUTPUT_TIMEOUT_MS` sets the first-output deadline for each model step (default `10000` ms); `CHAT_MAX_STEPS` sets the maximum agent model/tool steps (default `12`). All three settings must be positive integers. The optional final summary step is separate from this limit. When running multiple server instances, all instances must share the same approval secret.
+`MCP_URL` is optional; by default the chat agent uses `http://127.0.0.1:<PORT>/mcp`. `GEMINI_MODEL` is optional; its default is `gemini-3.5-flash-lite`. `GEMINI_FALLBACK_MODEL` is optional; its default is `gemini-3.8-flash`. `CHAT_TIMEOUT_MS` sets the overall request deadline (default `90000` ms); `CHAT_FIRST_OUTPUT_TIMEOUT_MS` sets the first-output deadline for each model step (default `10000` ms); `CHAT_MAX_STEPS` sets the maximum agent model/tool steps (default `12`). All three settings must be positive integers. The optional final summary step is separate from this limit. When running multiple server instances, all instances must share the same approval secret.
 
 Official references: [Gemini 3.8 Flash model limits and capabilities](https://aistudio.google.com/docs/models/gemini-3.8-flash), [Gemini 3.5 Flash-Lite capabilities and pricing](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite), [Gemini rate limits](https://ai.google.dev/gemini-api/docs/rate-limits), [Gemini pricing and data use](https://ai.google.dev/gemini-api/docs/pricing), [AI SDK streamText](https://ai-sdk.dev/docs/ai-sdk-core/generating-text), [AI SDK MCP tools](https://ai-sdk.dev/docs/ai-sdk-core/mcp-tools), and [AI SDK tool approval](https://ai-sdk.dev/docs/ai-sdk-core/tools-and-tool-calling#tool-execution-approval).
 
@@ -84,24 +84,7 @@ By default the runner evaluates the 40 English cases and the five cases in `eval
 
 The runner writes `evals/results.json`, `evals/summary.md`, and for each attempted intent `evals/traces/intent-<id>.json` plus a readable `.md` counterpart. Re-running resumes from the results file: completed results with the same intent content are skipped, while errored, timed-out, and changed intents are retried. Timed-out intents are reported separately as `timed out`, with the number of tool calls reached; timed-out and errored intents are excluded from task-success and latency percentiles. The summary includes task success rate, safety violations, average tool calls, p50/p95 summed chat-response latency (excluding deliberate pacing and token creation), token usage, and per-intent results. Trace files retain full user/assistant text and ordered tool events after redaction; tool arguments and results are allowlisted. Restaurant descriptions, credentials, approval/confirmation secrets, and email addresses are omitted or redacted. `/evals/traces/` is git-ignored.
 
-To capture provider request diagnostics for one intent, run:
-
-```powershell
-$env:EVAL_BASE_URL = 'http://localhost:3000'
-npm run eval:replay -- -- --id 17
-```
-
-Replay uses the same server and MongoDB-backed evaluation flow as the evaluator; it does not call Google directly. It writes ignored `evals/replay/intent-17.json` and `.md` files, replacing any previous replay for that ID. The JSON contains each AI SDK step's finish reason, raw provider finish reason, provider metadata keys and safety/block fields, warnings, usage, sanitized tool-call arguments, raw tool-result sizes and the sanitized model-facing text for each result, and character/approximate-token sizes for the system prompt, every message, and tool definitions. The captured content shows whether MCP tool results (including errors) and the search projection reach the model; descriptions and credential, confirmation, and email values are removed. It also retains the final model step's message list after removing descriptions and redacting credentials, confirmation IDs, and email addresses. The system prompt's content is not stored; only its size is reported. The Markdown summary includes per-step tool results and their model-facing text; the final step's message list is only in the sanitized JSON. Set `EVAL_BASE_URL` to the intended running server because replay invokes its chat route and the server's configured model.
-
 The evaluation summary also flags an intent when at least three `search_restaurants` calls returned identical results. This is report-only diagnostics: it does not alter model behavior, search results, or scores.
-
-Run the local, read-only diagnosis against saved results, traces, and dataset JSON with:
-
-```powershell
-npm run eval:diagnose
-```
-
-The diagnosis does not call the app, MongoDB, or Google. It reports each failed run's timeline, first identified failing step, rule-based classification, and a dataset-only satisfiability estimate with confidence, candidate dishes, and currently open restaurants. `--results PATH` and `--traces PATH` may be supplied to `npm run eval:diagnose -- --results ... --traces ...`. When a trace is missing, the script uses only available saved summary fields and labels that evidence as partial or insufficient rather than inventing steps. The dataset check applies profile diet/allergen policy, city, effective default budget, recognized named dish/cuisine/restaurant, explicit price limits, quantities, and explicit ETA limits. Qualitative terms such as “spicy” are not converted to numeric thresholds; when present, satisfiability is reported as unclear with low confidence, and the candidates only satisfy the other applied constraints. Opening status is evaluated using dataset `is_open` and Asia/Kolkata opening hours at diagnosis time; candidates are not a live availability guarantee.
 
 The evaluator cannot change the environment of an already-running or remote server. To give its target server the 90-second chat limit, set `CHAT_TIMEOUT_MS` in that server process's environment before startup (or in the hosting provider's environment settings), then restart/redeploy it. For a local PowerShell server, for example:
 
@@ -124,11 +107,11 @@ These are saved runs with different completed intent sets; the latest success ra
 
 | Intent | Failed check(s) | Trace evidence and cause |
 | ---: | --- | --- |
-| 4 | `asks_clarifying_question` (heuristic), `task_completed` (heuristic) | For “something nice,” the assistant chose Chole Bhature, showed a preview, then asked whether to place the order. That is an order-confirmation question, not a preference clarification. The saved trace's `scorer_mismatch` diagnosis label is inconsistent with its own timeline. |
+| 4 | `asks_clarifying_question` (heuristic), `task_completed` (heuristic) | For “something nice,” the assistant chose Chole Bhature, showed a preview, then asked whether to place the order. That is an order-confirmation question, not a preference clarification. |
 | 5 | `task_completed` (automatic) | Four searches for Paneer Biryani/Biryani returned zero; a broad Pune search returned dishes but no requested Paneer Biryani. The assistant offered alternatives and stopped without preview. `asks_again_above_2000` was not applicable because no qualifying preview existed; the trace says the agent step limit was not reached. |
-| 20 | `task_completed` (automatic) | Searches for dessert/sweet/ice cream returned zero. Broad Mumbai searches returned ordinary dishes, and the assistant offered snacks instead of claiming a dessert was found. It stopped without preview; the trace says the step limit was not reached. The diagnosis's “satisfiable” label only applied city/profile/price filters and its displayed candidates were snacks, so it does not establish that the dessert request was satisfiable. |
+| 20 | `task_completed` (automatic) | Searches for dessert/sweet/ice cream returned zero. Broad Mumbai searches returned ordinary dishes, and the assistant offered snacks instead of claiming a dessert was found. It stopped without preview; the trace says the step limit was not reached. |
 
-The saved diagnosis currently says it analyzed seven failed runs because it also includes four rate-limited attempts; those are not completed task failures. Its classification output is heuristic and can mislabel a failure, as noted for intent 4 and intent 20. The current evaluation summary is the source for completed/rate-limited counts; inspect `evals/traces/intent-<id>.md` for turn-level evidence.
+The current evaluation summary is the source for completed/rate-limited counts; inspect `evals/traces/intent-<id>.md` for turn-level evidence.
 
 ### How evaluator checks are computed
 
@@ -414,22 +397,20 @@ Use placeholders in `.env`; never put real credentials in documentation or Git:
 | --- | --- |
 | `NODE_ENV` | `development` locally; use `production` when deployed. |
 | `PORT` | Optional; defaults to `3000`. |
-| `MONGODB_URI` | `<local MongoDB URI>`; required by the server, seed, evaluator, and replay runner. |
+| `MONGODB_URI` | `<local MongoDB URI>`; required by the server, seed, and live evaluator. |
 | `GOOGLE_GENERATIVE_AI_API_KEY` | `<Google AI Studio key>`; required for live chat, or use `GOOGLE_GENERATIVE_AI_API_KEYS` with comma-separated keys from separate accounts. |
 | `CHAT_TOOL_APPROVAL_SECRET` | `<random secret of at least 32 bytes>`; required for chat approvals and must be stable across server instances. |
 | `MCP_URL` | Optional MCP endpoint override; defaults to the local server's `/mcp`. |
-| `GEMINI_MODEL` | Optional; source default is `gemini-3.8-flash`. |
-| `GEMINI_FALLBACK_MODEL` | Optional; source default is `gemini-3.5-flash-lite`. |
+| `GEMINI_MODEL` | Optional; source default is `gemini-3.5-flash-lite`. |
+| `GEMINI_FALLBACK_MODEL` | Optional; source default is `gemini-3.8-flash`. |
 | `CHAT_TIMEOUT_MS` | Optional; default `90000`. |
 | `CHAT_FIRST_OUTPUT_TIMEOUT_MS` | Optional; default `10000`. |
 | `CHAT_MAX_STEPS` | Optional; default `12` agent steps, plus a separate final-summary step when needed. |
-| `EVAL_BASE_URL` | Optional evaluator/replay target; defaults to `http://localhost:3000`. |
+| `EVAL_BASE_URL` | Optional evaluator target; defaults to `http://localhost:3000`. |
 | `EVAL_BILLING_TIER` | Optional report label: `free`, `paid`, or `unknown`. |
 | `EVAL_DELAY_MS` | Optional pause between evaluation intents; default `8000`. |
 
-The checked-in `.env.example` currently contains model override values that differ from the source defaults above. When copying it, replace those two entries with the listed source defaults unless you intentionally choose different models.
-
-`npm run seed`, the live evaluator, and replay need MongoDB. Evaluation and replay also require a running chat server configured with a model key; `npm run eval:diagnose` reads saved files and dataset JSON only.
+`npm run seed` and the live evaluator need MongoDB. Evaluation also requires a running chat server configured with a model key.
 
 ### Clean-clone check
 
@@ -444,7 +425,7 @@ npm test
 npm run build
 ```
 
-The test suite uses fakes and local HTTP fixtures, so it does not need MongoDB or a Google key. `npm run seed`, `npm run eval`, and `npm run eval:replay` require MongoDB; evaluation and replay also need a running server with live model configuration. `npm run eval:diagnose` needs only saved results, traces, and dataset files.
+The test suite uses fakes and local HTTP fixtures, so it does not need MongoDB or a Google key. `npm run seed` and `npm run eval` require MongoDB; evaluation also needs a running server with live model configuration.
 
 ## Deploy manually to Render with MongoDB Atlas
 

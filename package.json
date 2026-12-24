@@ -10,8 +10,6 @@
     "start": "node src/server.js",
     "seed": "node src/seed.js",
     "eval": "node evals/run.js",
-    "eval:diagnose": "node scripts/diagnose-evals.js",
-    "eval:replay": "node scripts/replay-evals.js",
     "test": "node --test"
   },
   "dependencies": {

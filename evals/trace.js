@@ -250,7 +250,6 @@ export function createIntentTrace(intent, secrets = []) {
     simulatedReplies: [],
     finalState: null,
     checks: [],
-    firstWrongStep: null,
     fallback_reply: false
   };
 }
@@ -581,12 +580,6 @@ export function formatIntentTraceMarkdown(trace) {
     '## Timeline',
     ''
   ];
-  if (trace.firstWrongStep) {
-    lines.push(
-      `> **First step where the flow went wrong:** step ${trace.firstWrongStep.step}: ${trace.firstWrongStep.reason}`,
-      ''
-    );
-  }
   for (const event of trace.timeline) {
     lines.push(
       `### ${event.step}. ${event.type}`,

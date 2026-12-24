@@ -13,7 +13,6 @@ import User from '../src/models/user.js';
 import { hashToken } from '../src/services/auth.js';
 import { getToolEventsForScoring, scoreIntent } from './scoring.js';
 import { estimateRunUsageCost } from './pricing.js';
-import { classifyFailure } from './diagnosis.js';
 import {
   appendTraceEvent,
   appendTraceResponse,
@@ -635,15 +634,13 @@ async function parseChatStream(response) {
 
   const outputStarted = chunks.some(isModelOutputChunk);
   const usage = lastMessage?.metadata?.twiggyEval;
-  const replay = lastMessage?.metadata?.twiggyReplay;
   return {
     message: lastMessage,
     chunks,
     errorText,
     streamError,
     outputStarted,
-    usage: isRecord(usage) ? usage : null,
-    replay: isRecord(replay) ? replay : null
+    usage: isRecord(usage) ? usage : null
   };
 }
 
@@ -1073,8 +1070,7 @@ async function requestChat({
   delayFn,
   maxRetries,
   rateLimitRetries,
-  httpTimeoutMs,
-  replayMetricsRequested = false
+  httpTimeoutMs
 }) {
   let activeLatencyMs = 0;
   let providerRetriesUsed = 0;
@@ -1089,10 +1085,7 @@ async function requestChat({
         headers: {
           Authorization: `Bearer ${token}`,
           'content-type': 'application/json',
-          'x-twiggy-eval-metrics': '1',
-          ...(replayMetricsRequested
-            ? { 'x-twiggy-replay-metrics': '1' }
-            : {})
+          'x-twiggy-eval-metrics': '1'
         },
         body: JSON.stringify({
           id: conversationId,
@@ -1396,8 +1389,6 @@ async function runOneIntent(intent, context) {
   let token;
   let finalAssistantReply = '';
   let fallbackReply = false;
-  const replaySteps = [];
-  let finalStepMessages = [];
   let chatLatencyMs = 0;
   let clarificationAnswered = false;
   let confirmationAnswered = false;
@@ -1427,12 +1418,6 @@ async function runOneIntent(intent, context) {
       chatLatencyMs += response.latencyMs || 0;
       if (response.usage) mergeUsage(usageRecords, response.usage);
       if (response.usage?.fallbackReply === true) fallbackReply = true;
-      if (response.replay) {
-        replaySteps.push(...(response.replay.steps || []));
-        if (Array.isArray(response.replay.finalStepMessages)) {
-          finalStepMessages = response.replay.finalStepMessages;
-        }
-      }
       for (const secret of appendTraceResponse(
         trace,
         response,
@@ -1628,14 +1613,6 @@ async function runOneIntent(intent, context) {
         ? !fallbackReply && Boolean(score?.success)
         : null,
     ...(fallbackReply ? { fallback_reply: true } : {}),
-    ...(context.replayMetricsRequested
-      ? {
-          replay: {
-            steps: replaySteps,
-            finalStepMessages
-          }
-        }
-      : {}),
     ...(errorCategory ? { errorCategory } : {}),
     ...(errorDetails ? { errorDetails } : {}),
     toolTrace: toolTrace.map((entry) => ({
@@ -1673,17 +1650,6 @@ async function runOneIntent(intent, context) {
     checks: score?.checks || [],
     violations: score?.violations || []
   };
-  const diagnosis = classifyFailure({ intent, result, trace });
-  if (status !== 'completed' || result.success === false) {
-    trace.firstWrongStep = diagnosis.firstWrongStep;
-    trace.diagnosis = {
-      classification: diagnosis.classification,
-      reason: diagnosis.reason,
-      ...(diagnosis.rule ? { rule: diagnosis.rule } : {}),
-      ...(diagnosis.toolError ? { toolError: diagnosis.toolError } : {}),
-      evidenceLevel: diagnosis.evidenceLevel
-    };
-  }
   return { result, trace };
 }
 
@@ -1703,7 +1669,6 @@ export async function runEvaluation({
   retryErrors = false,
   rerunFailed = false,
   force = false,
-  replayMetricsRequested = false,
   maxRetries = DEFAULT_HTTP_RETRIES,
   rateLimitRetries = DEFAULT_RATE_LIMIT_RETRIES,
   httpTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
@@ -1737,8 +1702,7 @@ export async function runEvaluation({
     rateLimitRetries,
     httpTimeoutMs,
     database,
-    billingTier,
-    replayMetricsRequested
+    billingTier
   };
 
   for (const intent of selectedIntents) {

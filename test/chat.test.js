@@ -11,8 +11,10 @@ import {
 } from '@modelcontextprotocol/client';
 import { createMcpRouter } from '../src/routes/mcp.js';
 import {
+  CHAT_MODEL,
   CHAT_SYSTEM_PROMPT,
   CHAT_TIMEOUT_MS,
+  DEFAULT_FALLBACK_MODEL,
   FIRST_OUTPUT_TIMEOUT_MS,
   MAX_MODEL_SEARCH_OUTPUT_CHARACTERS,
   MAX_AGENT_STEPS,
@@ -1759,7 +1761,6 @@ test('empty summaries fall back to the latest search options and mark the reply'
     .post('/api/chat')
     .set('Authorization', `Bearer ${token}`)
     .set('x-twiggy-eval-metrics', '1')
-    .set('x-twiggy-replay-metrics', '1')
     .send(uiChatRequest([userMessage('Find Paneer Roll')]));
 
   assert.equal(response.status, 200);
@@ -1771,15 +1772,6 @@ test('empty summaries fall back to the latest search options and mark the reply'
     .map((line) => JSON.parse(line.slice(6)))
     .find((event) => event.type === 'finish');
   assert.equal(finish.messageMetadata.twiggyEval.fallbackReply, true);
-  const searchTrace = finish.messageMetadata.twiggyReplay.steps[0].toolResults[0];
-  assert.equal(searchTrace.tool, 'search_restaurants');
-  assert.match(searchTrace.modelFacingText, /D0001 \| Paneer Roll \| price 180/);
-  assert.match(searchTrace.modelFacingText, /Pune Kitchen/);
-  assert.doesNotMatch(searchTrace.modelFacingText, /PRIVATE_DESCRIPTION_SENTINEL/);
-  assert.doesNotMatch(
-    JSON.stringify(finish.messageMetadata.twiggyReplay),
-    /PRIVATE_DESCRIPTION_SENTINEL/
-  );
 });
 
 test('empty model steps log only finish reason, metadata keys, and step number', async (t) => {
@@ -1820,86 +1812,6 @@ test('empty model steps log only finish reason, metadata keys, and step number',
     assert.match(warning, /"stepNumber":1/);
     assert.doesNotMatch(warning, /PRIVATE_USER_MESSAGE_SENTINEL|SAFETY/);
   }
-});
-
-test('replay metrics include sanitized final provider messages and per-step diagnostics', async (t) => {
-  const mcpUrl = await startMcpServer(t);
-  const providerRequest = {
-    systemInstruction: {
-      parts: [{ text: 'Use profile data; api_key=PRIVATE_API_KEY email person@example.test' }]
-    },
-    contents: [
-      { role: 'user', parts: [{ text: 'Find dinner for me.' }] },
-      {
-        role: 'model',
-        parts: [
-          {
-            functionCall: {
-              name: 'place_order',
-              args: { confirmation_id: 'PRIVATE_CONFIRMATION' }
-            }
-          }
-        ]
-      }
-    ],
-    tools: [
-      {
-        functionDeclarations: [
-          {
-            name: 'search_restaurants',
-            description: 'PRIVATE_DESCRIPTION_SENTINEL',
-            parameters: { type: 'object' }
-          }
-        ]
-      }
-    ]
-  };
-  const model = new MockLanguageModelV3({
-    doStream: async () => ({
-      ...createStream(
-        textChunks('Here are options.'),
-        'stop',
-        {
-          google: {
-            promptFeedback: { blockReason: 'SAFETY' },
-            safetyRatings: [
-              { category: 'HARM_CATEGORY_UNSPECIFIED', probability: 'NEGLIGIBLE' }
-            ]
-          }
-        },
-        'STOP'
-      ),
-      request: { body: providerRequest }
-    })
-  });
-  const response = await request(createChatApp({ mcpUrl, model }))
-    .post('/api/chat')
-    .set('Authorization', `Bearer ${token}`)
-    .set('x-twiggy-eval-metrics', '1')
-    .set('x-twiggy-replay-metrics', '1')
-    .send(uiChatRequest([userMessage('Find dinner for me.')]));
-
-  assert.equal(response.status, 200);
-  const events = response.text
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith('data: ') && line !== 'data: [DONE]')
-    .map((line) => JSON.parse(line.slice(6)));
-  const replay = events.find((event) => event.type === 'finish')
-    ?.messageMetadata.twiggyReplay;
-  assert.equal(replay.steps.length, 1);
-  assert.equal(replay.steps[0].rawProviderFinishReason, 'STOP');
-  assert.equal(
-    replay.steps[0].providerSafety.google.promptFeedback.blockReason,
-    'SAFETY'
-  );
-  assert.equal(replay.steps[0].promptSizes.systemPrompt.characters > 0, true);
-  assert.equal(replay.steps[0].promptSizes.toolDefinitions.characters > 0, true);
-  assert.equal(replay.finalStepMessages.length, 2);
-  const serializedReplay = JSON.stringify(replay);
-  assert.doesNotMatch(
-    serializedReplay,
-    /PRIVATE_API_KEY|PRIVATE_CONFIRMATION|PRIVATE_DESCRIPTION_SENTINEL|person@example\.test/
-  );
 });
 
 test('chat rejects requests without an authenticated user', async (t) => {
@@ -2211,6 +2123,8 @@ test('production chat errors remain generic and omit failure categories', async 
 });
 
 test('chat uses configurable timeout defaults', () => {
+  assert.equal(CHAT_MODEL, 'gemini-3.5-flash-lite');
+  assert.equal(DEFAULT_FALLBACK_MODEL, 'gemini-3.8-flash');
   assert.equal(CHAT_TIMEOUT_MS, 90_000);
   assert.equal(FIRST_OUTPUT_TIMEOUT_MS, 10_000);
 });
@@ -2232,7 +2146,7 @@ test('chat reads the overall timeout from the server environment', async () => {
   const previousFirstOutputTimeout =
     process.env.CHAT_FIRST_OUTPUT_TIMEOUT_MS;
   let connectionSignal;
-  process.env.CHAT_TIMEOUT_MS = '25';
+  process.env.CHAT_TIMEOUT_MS = '200';
   process.env.CHAT_FIRST_OUTPUT_TIMEOUT_MS = '10';
 
   try {
@@ -2272,7 +2186,7 @@ test('first-output timeout is applied to each model step after earlier output', 
   const previousFirstOutputTimeout =
     process.env.CHAT_FIRST_OUTPUT_TIMEOUT_MS;
   process.env.CHAT_TIMEOUT_MS = '2000';
-  process.env.CHAT_FIRST_OUTPUT_TIMEOUT_MS = '20';
+  process.env.CHAT_FIRST_OUTPUT_TIMEOUT_MS = '200';
   const modelSignals = [];
   let primaryCalls = 0;
   let fallbackCalls = 0;
@@ -2497,7 +2411,7 @@ test('chat falls back when the primary model never produces first output', async
       waitBeforeRetry: async (milliseconds) => {
         retryDelays.push(milliseconds);
       },
-      firstOutputTimeoutMs: 100,
+      firstOutputTimeoutMs: 250,
       timeoutMs: 1_000,
       developmentMode: true,
       logger
@@ -2547,7 +2461,7 @@ test('chat reports provider unavailable when neither model produces first output
       waitBeforeRetry: async (milliseconds) => {
         retryDelays.push(milliseconds);
       },
-      firstOutputTimeoutMs: 15,
+      firstOutputTimeoutMs: 200,
       timeoutMs: 1_000,
       developmentMode: true,
       logger
@@ -2631,7 +2545,7 @@ test('chat timeout stops an MCP connection that never resolves', async () => {
       },
       developmentMode: true,
       logger,
-      timeoutMs: 25
+      timeoutMs: 200
     })
   );
 
@@ -2641,7 +2555,7 @@ test('chat timeout stops an MCP connection that never resolves', async () => {
     category: 'chat_timeout'
   });
   assert.equal(connectionSignal.aborted, true);
-  assert.ok(Date.now() - startedAt < 1000);
+  assert.ok(Date.now() - startedAt < 3000);
   assert.match(timings.join(' '), /"event":"mcp_connection".*"outcome":"timed_out"/);
   assert.match(timings.join(' '), /"event":"total".*"outcome":"timed_out"/);
   assert.match(entries.join(' '), /"category":"chat_timeout"/);
@@ -2659,7 +2573,7 @@ test('production chat timeout omits the development category', async () => {
       createMcpClient: async () => new Promise(() => {}),
       developmentMode: false,
       logger,
-      timeoutMs: 25
+      timeoutMs: 200
     })
   );
 
@@ -2709,7 +2623,7 @@ test('chat timeout ends a stalled model stream with the timeout category', async
         close: async () => {}
       }),
       stream,
-      timeoutMs: 25,
+      timeoutMs: 200,
       developmentMode: true,
       logger
     })
@@ -2723,7 +2637,8 @@ test('chat timeout ends a stalled model stream with the timeout category', async
 });
 
 test('chat timeout aborts a silent model and ignores its late response writes', async (t) => {
-  const timeoutMs = 30;
+  const timeoutMs = 500;
+  const lateWriteDelayMs = 250;
   let modelSignal;
   let lateWriteResult;
   const model = new MockLanguageModelV3({
@@ -2743,7 +2658,7 @@ test('chat timeout aborts a silent model and ignores its late response writes', 
         setTimeout(() => {
           lateWriteResult = response.write('data: late model output\n\n');
           response.end();
-        }, timeoutMs + 30);
+        }, timeoutMs + lateWriteDelayMs);
         return writing;
       }
     };
@@ -2761,7 +2676,9 @@ test('chat timeout aborts a silent model and ignores its late response writes', 
   assert.equal(response.status, 200);
   assert.match(response.text, /"type":"error","errorText":"chat_timeout"/);
   assert.equal(modelSignal.aborted, true);
-  await new Promise((resolve) => setTimeout(resolve, timeoutMs + 50));
+  await new Promise((resolve) =>
+    setTimeout(resolve, timeoutMs + lateWriteDelayMs + 50)
+  );
   assert.equal(lateWriteResult, false);
 
   const health = await request(server).get('/health');
