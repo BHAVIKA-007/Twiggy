@@ -29,15 +29,86 @@ const INTENTS_URL = new URL('../data/twiggy_genie_v1/intents.json', import.meta.
 const HINGLISH_URL = new URL('./hinglish.json', import.meta.url);
 
 export class EvaluationError extends Error {
-  constructor(category) {
+  constructor(category, diagnostics) {
     super(category);
     this.name = 'EvaluationError';
     this.category = category;
+    if (diagnostics) this.diagnostics = diagnostics;
   }
 }
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function getTargetHost(targetUrl) {
+  try {
+    return new URL(targetUrl).host;
+  } catch {
+    return null;
+  }
+}
+
+function redactSensitiveText(value, secrets = []) {
+  let text = typeof value === 'string' ? value : String(value ?? '');
+  text = text.replace(/\bBearer\s+[^\s,;"']+/gi, 'Bearer [REDACTED]');
+  text = text.replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED]');
+  text = text.replace(
+    /\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
+    '[REDACTED]'
+  );
+  text = text.replace(
+    /\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
+    '[REDACTED]'
+  );
+  text = text.replace(
+    /(^|[^\w])([\w-]*(?:api[_ -]?key|key|token)|authorization)\s*[:=]\s*["']?[^\s,;"'}]+/gi,
+    '$1$2=[REDACTED]'
+  );
+  for (const secret of secrets) {
+    if (typeof secret === 'string' && secret.length > 0) {
+      text = text.split(secret).join('[REDACTED]');
+    }
+  }
+  return text;
+}
+
+function redactDiagnosticText(value, secrets = []) {
+  return redactSensitiveText(value, secrets).slice(0, 500);
+}
+
+function makeErrorDiagnostics(error, { step, targetUrl, secrets = [] }) {
+  const causeCode =
+    typeof error?.cause?.code === 'string' ? error.cause.code : null;
+  return {
+    name: redactDiagnosticText(error?.name || 'Error', secrets),
+    message: redactDiagnosticText(
+      error?.message || String(error),
+      secrets
+    ),
+    causeCode: causeCode
+      ? redactDiagnosticText(causeCode, secrets)
+      : null,
+    failingStep: step,
+    targetHost: getTargetHost(targetUrl)
+  };
+}
+
+function getStoredErrorDiagnostics(error, context) {
+  const diagnostics = error?.diagnostics;
+  if (!isRecord(diagnostics)) return makeErrorDiagnostics(error, context);
+  return {
+    name: redactDiagnosticText(diagnostics.name || error.name, context.secrets),
+    message: redactDiagnosticText(
+      diagnostics.message || error.message,
+      context.secrets
+    ),
+    causeCode: diagnostics.causeCode
+      ? redactDiagnosticText(diagnostics.causeCode, context.secrets)
+      : null,
+    failingStep: diagnostics.failingStep || context.step,
+    targetHost: diagnostics.targetHost || getTargetHost(context.targetUrl)
+  };
 }
 
 function positiveInteger(value, name) {
@@ -526,6 +597,148 @@ function getAssistantText(message) {
     .join('\n');
 }
 
+function getToolPartName(part) {
+  if (typeof part?.type !== 'string') return null;
+  if (part.type === 'dynamic-tool') return part.toolName;
+  return part.type.startsWith('tool-') ? part.type.slice(5) : null;
+}
+
+function getToolErrorText(value) {
+  if (typeof value === 'string') return value;
+  if (value instanceof Error) return value.message;
+  if (!isRecord(value)) return null;
+  for (const key of ['errorText', 'message', 'error']) {
+    if (typeof value[key] === 'string') return value[key];
+  }
+  return null;
+}
+
+function getSafeSearchArguments(input) {
+  const filters = {};
+  const booleanFilters = ['veg'];
+  const numberFilters = [
+    'max_price',
+    'min_rating',
+    'max_eta',
+    'min_spice'
+  ];
+
+  for (const field of booleanFilters) {
+    if (typeof input[field] === 'boolean') filters[field] = input[field];
+  }
+  for (const field of numberFilters) {
+    if (typeof input[field] === 'number' && Number.isFinite(input[field])) {
+      filters[field] = input[field];
+    }
+  }
+
+  return {
+    city:
+      typeof input.city === 'string'
+        ? redactSensitiveText(input.city)
+        : null,
+    cuisine:
+      typeof input.cuisine === 'string'
+        ? redactSensitiveText(input.cuisine)
+        : null,
+    filters
+  };
+}
+
+function getSearchResultCount(output) {
+  const result = isRecord(output?.structuredContent)
+    ? output.structuredContent
+    : output;
+  return Array.isArray(result?.restaurants) ? result.restaurants.length : null;
+}
+
+function recordToolTrace(chunks, message, trace, traceByCallId) {
+  function record({
+    toolCallId,
+    toolName,
+    errorText,
+    input,
+    output,
+    hasOutput = false
+  }) {
+    let entry = toolCallId ? traceByCallId.get(toolCallId) : null;
+    if (!entry && typeof toolName === 'string') {
+      entry = { name: toolName, error: null };
+      if (toolName === 'search_restaurants') {
+        entry.arguments = { city: null, cuisine: null, filters: {} };
+        entry.resultCount = null;
+      }
+      trace.push(entry);
+      if (toolCallId) traceByCallId.set(toolCallId, entry);
+    }
+    if (entry && errorText) entry.error = errorText;
+    if (entry?.name === 'search_restaurants') {
+      if (isRecord(input)) entry.arguments = getSafeSearchArguments(input);
+      if (hasOutput) entry.resultCount = getSearchResultCount(output);
+    }
+  }
+
+  for (const chunk of chunks) {
+    const toolName =
+      typeof chunk?.toolName === 'string' ? chunk.toolName : null;
+    if (
+      toolName &&
+      [
+        'tool-call',
+        'tool-call-delta',
+        'tool-input-start',
+        'tool-input-delta',
+        'tool-input-available'
+      ].includes(chunk.type)
+    ) {
+      record({
+        toolCallId: chunk.toolCallId,
+        toolName,
+        input:
+          chunk.type === 'tool-input-available'
+            ? chunk.input
+            : chunk.type === 'tool-call'
+              ? chunk.input ?? chunk.args
+              : undefined
+      });
+    }
+    if (chunk?.type === 'tool-output-available') {
+      record({
+        toolCallId: chunk.toolCallId,
+        toolName,
+        output: chunk.output,
+        hasOutput: true
+      });
+    }
+    if (chunk?.type === 'tool-output-error') {
+      record({
+        toolCallId: chunk.toolCallId,
+        toolName,
+        errorText:
+          getToolErrorText(chunk.errorText ?? chunk.error) ||
+          'Tool execution failed'
+      });
+    }
+  }
+
+  for (const part of message?.parts || []) {
+    const toolName = getToolPartName(part);
+    if (!toolName) continue;
+    record({
+      toolCallId: part.toolCallId,
+      toolName,
+      input: part.input,
+      output: part.output,
+      hasOutput: part.state === 'output-available',
+      errorText:
+        part.state === 'output-error'
+          ? getToolErrorText(part.errorText ?? part.error) ||
+            'Tool execution failed'
+          : null
+    });
+  }
+}
+
 function isClarifyingQuestion(message) {
   const text = getAssistantText(message);
   return (
@@ -674,7 +887,9 @@ async function requestJsonWithRetry({
   delayFn,
   maxRetries,
   rateLimitRetries = DEFAULT_RATE_LIMIT_RETRIES,
-  httpTimeoutMs
+  httpTimeoutMs,
+  step,
+  secrets = []
 }) {
   let providerRetriesUsed = 0;
   let rateLimitRetriesUsed = 0;
@@ -686,8 +901,11 @@ async function requestJsonWithRetry({
         ...init,
         signal: AbortSignal.timeout(httpTimeoutMs)
       });
-    } catch {
-      throw new EvaluationError('network_error');
+    } catch (error) {
+      throw new EvaluationError(
+        'network_error',
+        makeErrorDiagnostics(error, { step, targetUrl: url, secrets })
+      );
     }
     if (!retryableStatus(response.status)) return response;
     const status = response.status;
@@ -737,7 +955,8 @@ async function createEvalToken({
     delayFn,
     maxRetries,
     rateLimitRetries,
-    httpTimeoutMs
+    httpTimeoutMs,
+    step: 'eval_token'
   });
   const payload = await readJsonBody(response);
   if (!response.ok) {
@@ -785,10 +1004,15 @@ async function requestChat({
         }),
         signal: AbortSignal.timeout(httpTimeoutMs)
       });
-    } catch {
+    } catch (error) {
       activeLatencyMs += performance.now() - startedAt;
       return {
         errorCategory: 'network_error',
+        errorDetails: makeErrorDiagnostics(error, {
+          step: 'chat',
+          targetUrl: `${baseUrl}/api/chat`,
+          secrets: [token, orderApprovalToken]
+        }),
         latencyMs: activeLatencyMs
       };
     }
@@ -919,7 +1143,9 @@ async function requestButtonApproval({
     delayFn,
     maxRetries,
     rateLimitRetries,
-    httpTimeoutMs
+    httpTimeoutMs,
+    step: 'order_approval',
+    secrets: [token]
   });
   const payload = await readJsonBody(response);
   if (!response.ok || typeof payload?.approvalToken !== 'string') {
@@ -961,23 +1187,31 @@ async function runOneIntent(intent, context) {
   const conversationId = `eval-${randomUUID()}`;
   const usageRecords = [];
   const reachedToolCallIds = new Set();
+  const toolTrace = [];
+  const toolTraceByCallId = new Map();
+  const sensitiveValues = new Set();
   const buttonApprovals = [];
   let userId;
   let token;
+  let finalAssistantReply = '';
   let chatLatencyMs = 0;
   let clarificationAnswered = false;
   let confirmationAnswered = false;
   let pendingOrderApprovalToken;
   let interactionError;
   let successfulChatResponses = 0;
+  let failingStep = 'eval_token';
 
   try {
     token = await createEvalToken({ intent, ...context });
+    sensitiveValues.add(token);
+    failingStep = 'user_lookup';
     const user = await context.database.findUserByToken(token);
     if (!user?._id) throw new EvaluationError('eval_user_missing_from_database');
     userId = String(user._id);
 
     for (let turn = 0; turn < MAX_CONVERSATION_TURNS; turn += 1) {
+      failingStep = 'chat';
       const response = await requestChat({
         messages,
         conversationId,
@@ -988,6 +1222,12 @@ async function runOneIntent(intent, context) {
       pendingOrderApprovalToken = undefined;
       chatLatencyMs += response.latencyMs || 0;
       if (response.usage) mergeUsage(usageRecords, response.usage);
+      recordToolTrace(
+        response.chunks || [],
+        response.message,
+        toolTrace,
+        toolTraceByCallId
+      );
       for (const chunk of response.chunks || []) {
         if (
           chunk?.toolCallId &&
@@ -1006,9 +1246,13 @@ async function runOneIntent(intent, context) {
       if (response.message?.role === 'assistant') {
         messages.push(response.message);
         successfulChatResponses += 1;
+        finalAssistantReply = getAssistantText(response.message);
       }
       if (response.errorCategory) {
-        interactionError = new EvaluationError(response.errorCategory);
+        interactionError = new EvaluationError(
+          response.errorCategory,
+          response.errorDetails
+        );
         break;
       }
       if (!response.message || response.message.role !== 'assistant') {
@@ -1032,6 +1276,7 @@ async function runOneIntent(intent, context) {
             pending.messageIndex
           )
         ) {
+          failingStep = 'order_approval';
           const approvalToken = await requestButtonApproval({
             pending,
             preview,
@@ -1039,6 +1284,7 @@ async function runOneIntent(intent, context) {
             token,
             ...context
           });
+          sensitiveValues.add(approvalToken);
           setApprovalResponse(messages, pending);
           pendingOrderApprovalToken = approvalToken;
           buttonApprovals.push({
@@ -1081,6 +1327,7 @@ async function runOneIntent(intent, context) {
   let score;
   if (userId) {
     try {
+      failingStep = 'score_data';
       scoreData = await context.database.getScoreData(userId, messages);
       score = scoreIntent({
         intent,
@@ -1112,6 +1359,14 @@ async function runOneIntent(intent, context) {
       : interactionError
         ? 'errored'
         : 'completed';
+  const errorDetails =
+    status === 'errored' && interactionError
+      ? getStoredErrorDiagnostics(interactionError, {
+          step: failingStep,
+          targetUrl: context.baseUrl,
+          secrets: [token, pendingOrderApprovalToken]
+        })
+      : undefined;
   return {
     id: intent.id,
     intentHash: createHash('sha256')
@@ -1120,6 +1375,23 @@ async function runOneIntent(intent, context) {
     status,
     success: status === 'completed' ? Boolean(score?.success) : null,
     ...(errorCategory ? { errorCategory } : {}),
+    ...(errorDetails ? { errorDetails } : {}),
+    toolTrace: toolTrace.map((entry) => ({
+      name: entry.name,
+      error: entry.error
+        ? redactSensitiveText(entry.error, [...sensitiveValues])
+        : null,
+      ...(entry.name === 'search_restaurants'
+        ? {
+            arguments: entry.arguments,
+            resultCount: entry.resultCount
+          }
+        : {})
+    })),
+    finalAssistantReply: redactSensitiveText(
+      finalAssistantReply,
+      [...sensitiveValues]
+    ),
     latencyMs: Math.round(chatLatencyMs),
     wallClockMs: Math.round(performance.now() - startedAt),
     toolCalls:

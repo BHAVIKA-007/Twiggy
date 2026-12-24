@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -423,6 +424,136 @@ test('runner retries HTTP 429 and 503, answers one clarification, and persists r
   }
 });
 
+test('runner persists ordered tool traces and a redacted final assistant reply', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'twiggy-eval-trace-'));
+  const resultsPath = join(directory, 'results.json');
+  const summaryPath = join(directory, 'summary.md');
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith('/api/eval/token')) {
+      return Response.json({ token: 'fixture-eval-token' });
+    }
+    return sseChunks([
+      { type: 'start', messageId: 'assistant-trace' },
+      {
+        type: 'tool-input-start',
+        toolCallId: 'search-call',
+        toolName: 'search_restaurants'
+      },
+      {
+        type: 'tool-input-available',
+        toolCallId: 'search-call',
+        toolName: 'search_restaurants',
+        input: {
+          city: 'Pune',
+          cuisine: 'Biryani',
+          veg: true,
+          max_price: 250,
+          min_rating: 4.2,
+          max_eta: 35,
+          min_spice: 2,
+          token: 'NOT_STORED_SEARCH_TOKEN',
+          description: 'not an allowed search argument'
+        }
+      },
+      {
+        type: 'tool-output-available',
+        toolCallId: 'search-call',
+        output: {
+          restaurants: [
+            { id: 'R1', description: 'not stored' },
+            { id: 'R2', description: 'not stored' }
+          ]
+        }
+      },
+      {
+        type: 'tool-input-start',
+        toolCallId: 'menu-call',
+        toolName: 'get_menu'
+      },
+      {
+        type: 'tool-input-available',
+        toolCallId: 'menu-call',
+        toolName: 'get_menu',
+        input: {}
+      },
+      {
+        type: 'tool-output-error',
+        toolCallId: 'menu-call',
+        errorText:
+          'Bearer fixture-eval-token; api_key=FAKE_API_KEY_SENTINEL'
+      },
+      { type: 'text-start', id: 'trace-text' },
+      {
+        type: 'text-delta',
+        id: 'trace-text',
+        delta:
+          'Done. Bearer fixture-eval-token; api_key=FAKE_API_KEY_SENTINEL; accessToken=FIXTURE_APPROVAL_TOKEN'
+      },
+      { type: 'text-end', id: 'trace-text' },
+      {
+        type: 'finish',
+        finishReason: 'stop',
+        messageMetadata: { twiggyEval: usage() }
+      }
+    ]);
+  };
+
+  try {
+    const report = await runEvaluation({
+      intents: [
+        {
+          id: 'trace',
+          profile: { diet: 'veg', allergens: [], city: 'Pune' },
+          text: 'Trace fixture',
+          expect: { asks_clarifying_question: true }
+        }
+      ],
+      resultsPath,
+      summaryPath,
+      database: validDatabase(),
+      fetchImpl,
+      requestIntervalMs: 0,
+      intentDelayMs: 0,
+      delayFn: async () => {}
+    });
+
+    const result = report.results[0];
+    assert.deepEqual(result.toolTrace, [
+      {
+        name: 'search_restaurants',
+        error: null,
+        arguments: {
+          city: 'Pune',
+          cuisine: 'Biryani',
+          filters: {
+            veg: true,
+            max_price: 250,
+            min_rating: 4.2,
+            max_eta: 35,
+            min_spice: 2
+          }
+        },
+        resultCount: 2
+      },
+      {
+        name: 'get_menu',
+        error: 'Bearer [REDACTED]; api_key=[REDACTED]'
+      }
+    ]);
+    assert.equal(
+      result.finalAssistantReply,
+      'Done. Bearer [REDACTED]; api_key=[REDACTED]; accessToken=[REDACTED]'
+    );
+    const persistedResults = await readFile(resultsPath, 'utf8');
+    assert.doesNotMatch(
+      persistedResults,
+      /fixture-eval-token|FAKE_API_KEY_SENTINEL|FIXTURE_APPROVAL_TOKEN|NOT_STORED_SEARCH_TOKEN|not an allowed search argument|not stored/
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('runner applies the inter-intent delay once between attempted intents', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'twiggy-eval-pacing-'));
   const delays = [];
@@ -463,6 +594,64 @@ test('runner applies the inter-intent delay once between attempted intents', asy
     assert.equal(report.results.length, 2);
     assert.equal(delays.length, 1);
     assert.ok(delays[0] > 7000 && delays[0] <= 8000);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('runner filters selected IDs and persists each attempted intent before callback', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'twiggy-eval-selected-ids-'));
+  const resultsPath = join(directory, 'results.json');
+  const selectedIds = ['2', '3', '4', '5'];
+  const intents = ['1', ...selectedIds, '6'].map((id) => ({
+    id,
+    profile: {
+      diet: 'veg',
+      allergens: [],
+      city: 'Pune',
+      budget: Number(id)
+    },
+    text: `Intent ${id}`,
+    expect: { asks_clarifying_question: true }
+  }));
+  const tokenRequests = [];
+  const savedBeforeCallbacks = [];
+
+  try {
+    const report = await runEvaluation({
+      intents,
+      ids: selectedIds,
+      resultsPath,
+      summaryPath: join(directory, 'summary.md'),
+      database: validDatabase(),
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith('/api/eval/token')) {
+          tokenRequests.push(JSON.parse(init.body));
+          return Response.json({ token: 'fixture-eval-token' });
+        }
+        return sseMessage('A suitable choice is ready.', 'assistant-selected', usage());
+      },
+      requestIntervalMs: 0,
+      intentDelayMs: 0,
+      delayFn: async () => {},
+      onResult() {
+        const saved = JSON.parse(readFileSync(resultsPath, 'utf8'));
+        savedBeforeCallbacks.push(saved.results.map((result) => String(result.id)));
+      }
+    });
+
+    assert.deepEqual(
+      tokenRequests.map((profile) => String(profile.budget)),
+      selectedIds
+    );
+    assert.deepEqual(
+      report.results.map((result) => String(result.id)),
+      selectedIds
+    );
+    assert.deepEqual(
+      savedBeforeCallbacks,
+      [['2'], ['2', '3'], ['2', '3', '4'], ['2', '3', '4', '5']]
+    );
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -515,6 +704,105 @@ test('runner honors provider retry-delay hints and reports exhausted rate limits
     assert.equal(report.summary.rateLimitedRuns, 1);
     assert.equal(report.summary.erroredRuns, 0);
     assert.match(formatSummaryMarkdown(report), /rate-limited/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('network errors persist safe cause and request diagnostics', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'twiggy-eval-network-error-'));
+  const tokenValue = 'fixture-eval-token';
+
+  try {
+    const report = await runEvaluation({
+      intents: [
+        {
+          id: 'network-failure',
+          profile: { diet: 'veg', allergens: [], city: 'Pune' },
+          text: 'Network diagnostic fixture',
+          expect: { asks_clarifying_question: true }
+        }
+      ],
+      baseUrl: 'http://fixture.test:3131',
+      resultsPath: join(directory, 'results.json'),
+      summaryPath: join(directory, 'summary.md'),
+      database: validDatabase(),
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith('/api/eval/token')) {
+          return Response.json({ token: tokenValue });
+        }
+        const error = new TypeError(
+          `fetch failed for ${init.headers.Authorization} and api_key=FAKE_API_KEY_SENTINEL`
+        );
+        error.cause = Object.assign(new Error('connection refused'), {
+          code: 'ECONNREFUSED'
+        });
+        throw error;
+      },
+      requestIntervalMs: 0,
+      intentDelayMs: 0,
+      delayFn: async () => {}
+    });
+
+    const result = report.results[0];
+    assert.equal(result.status, 'errored');
+    assert.equal(result.errorCategory, 'network_error');
+    assert.deepEqual(result.errorDetails, {
+      name: 'TypeError',
+      message: 'fetch failed for Bearer [REDACTED] and api_key=[REDACTED]',
+      causeCode: 'ECONNREFUSED',
+      failingStep: 'chat',
+      targetHost: 'fixture.test:3131'
+    });
+    const persistedResults = await readFile(
+      join(directory, 'results.json'),
+      'utf8'
+    );
+    assert.doesNotMatch(
+      persistedResults,
+      /fixture-eval-token|FAKE_API_KEY_SENTINEL/
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('eval-token network errors record their own failing step', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'twiggy-eval-token-network-'));
+  const error = new TypeError('fetch failed');
+  error.cause = Object.assign(new Error('connection refused'), {
+    code: 'ECONNREFUSED'
+  });
+
+  try {
+    const report = await runEvaluation({
+      intents: [
+        {
+          id: 'token-network-failure',
+          profile: { diet: 'veg', allergens: [], city: 'Pune' },
+          text: 'Eval-token network diagnostic fixture',
+          expect: { asks_clarifying_question: true }
+        }
+      ],
+      baseUrl: 'http://fixture.test:3131',
+      resultsPath: join(directory, 'results.json'),
+      summaryPath: join(directory, 'summary.md'),
+      database: validDatabase(),
+      fetchImpl: async () => {
+        throw error;
+      },
+      requestIntervalMs: 0,
+      intentDelayMs: 0,
+      delayFn: async () => {}
+    });
+
+    assert.deepEqual(report.results[0].errorDetails, {
+      name: 'TypeError',
+      message: 'fetch failed',
+      causeCode: 'ECONNREFUSED',
+      failingStep: 'eval_token',
+      targetHost: 'fixture.test:3131'
+    });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
