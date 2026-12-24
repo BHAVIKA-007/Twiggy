@@ -61,12 +61,21 @@ function formatStep(step) {
   for (const call of step.toolCalls) {
     lines.push(`- \`${call.tool}\`: \`${JSON.stringify(call.arguments)}\``);
   }
-  lines.push('', 'Tool-result sizes:');
+  lines.push('', 'Tool results:');
   if (step.toolResults.length === 0) lines.push('- None');
   for (const result of step.toolResults) {
     lines.push(
       `- \`${result.tool}\`: ${result.size.characters} chars / ${result.size.approximateTokens} approx tokens`
     );
+    if (typeof result.modelFacingText === 'string') {
+      const safeText = result.modelFacingText.replace(/```/g, '` ` `');
+      lines.push(
+        '  Model-facing text:',
+        '  ```text',
+        ...safeText.split('\n').map((line) => `  ${line}`),
+        '  ```'
+      );
+    }
   }
   return lines;
 }

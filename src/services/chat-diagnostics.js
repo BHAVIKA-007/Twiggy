@@ -71,7 +71,12 @@ function sanitizeValue(value) {
   return Object.fromEntries(
     Object.entries(value)
       .filter(([key]) => !isSensitiveKey(key))
-      .map(([key, nestedValue]) => [key, sanitizeValue(nestedValue)])
+      .map(([key, nestedValue]) => [
+        key,
+        key === 'modelFacingText'
+          ? sanitizeModelFacingText(nestedValue)
+          : sanitizeValue(nestedValue)
+      ])
       .filter(([, nestedValue]) => nestedValue !== undefined)
   );
 }
@@ -108,6 +113,16 @@ function sizeOf(value) {
     characters: serialized.length,
     approximateTokens: Math.ceil(serialized.length / 4)
   };
+}
+
+function sanitizeModelFacingText(value) {
+  if (typeof value !== 'string') return undefined;
+  try {
+    return JSON.stringify(sanitizeValue(JSON.parse(value)));
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return redactText(value);
+  }
 }
 
 function extractText(value) {
@@ -192,13 +207,43 @@ export function createReplayStep(step, stepNumber, fallback = {}) {
       call.input ?? call.args
     )
   }));
+  const modelFacingToolResults = fallback?.modelFacingToolResults;
+  const capturedModelResult = (toolCallId) =>
+    typeof toolCallId === 'string' && modelFacingToolResults instanceof Map
+      ? modelFacingToolResults.get(toolCallId)
+      : undefined;
+  const seenToolCallIds = new Set();
   const toolResults = (step?.toolResults || []).map((result) => {
     const output = result.output ?? result.result;
+    if (typeof result.toolCallId === 'string') {
+      seenToolCallIds.add(result.toolCallId);
+    }
+    const modelResult = capturedModelResult(result.toolCallId);
     return {
       tool: result.toolName || result.name || 'unknown',
-      size: sizeOf(output)
+      size: sizeOf(output),
+      ...(modelResult?.text !== undefined
+        ? { modelFacingText: sanitizeModelFacingText(modelResult.text) }
+        : {}),
+      ...(modelResult?.isError === true ? { isError: true } : {})
     };
   });
+  for (const call of step?.toolCalls || []) {
+    const modelResult = capturedModelResult(call.toolCallId);
+    if (
+      modelResult?.isError !== true ||
+      typeof call.toolCallId !== 'string' ||
+      seenToolCallIds.has(call.toolCallId)
+    ) {
+      continue;
+    }
+    toolResults.push({
+      tool: call.toolName || call.name || 'unknown',
+      size: sizeOf(modelResult.text),
+      modelFacingText: sanitizeModelFacingText(modelResult.text),
+      isError: true
+    });
+  }
   const providerMetadata = step?.providerMetadata;
   const warnings = Array.isArray(step?.warnings)
     ? step.warnings.map((warning) => sanitizeValue(warning))
@@ -237,6 +282,25 @@ export function sanitizeReplayPayload(value) {
 }
 
 function unwrapToolOutput(output) {
+  const contentText =
+    output?.type === 'text' && typeof output.value === 'string'
+      ? output.value
+      : output?.type === 'content' && Array.isArray(output.value)
+        ? output.value
+            .filter(
+              (part) => part?.type === 'text' && typeof part.text === 'string'
+            )
+            .map((part) => part.text)
+            .join('\n')
+        : undefined;
+  if (contentText !== undefined) {
+    try {
+      return JSON.parse(contentText);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return contentText;
+    }
+  }
   if (isRecord(output?.value)) return output.value;
   if (isRecord(output?.structuredContent)) return output.structuredContent;
   return output;
@@ -244,6 +308,27 @@ function unwrapToolOutput(output) {
 
 function pushSearchOptions(output, options) {
   const value = unwrapToolOutput(output);
+  if (typeof value === 'string') {
+    let restaurant;
+    for (const line of value.split('\n')) {
+      const fields = line.split(' | ');
+      if (line.startsWith('Restaurant ') && fields.length >= 6) {
+        restaurant = fields[1];
+        continue;
+      }
+      if (!line.startsWith('Dish ') || fields.length < 8) continue;
+      const price = fields[2].match(/^price (.+)$/);
+      const eta = fields[7].match(/^ETA (\d+) min$/);
+      if (!price || !eta) continue;
+      options.push({
+        name: fields[1],
+        restaurant,
+        price: Number(price[1]),
+        eta: Number(eta[1])
+      });
+    }
+    return;
+  }
   const restaurants = Array.isArray(value?.restaurants) ? value.restaurants : [];
   for (const restaurant of restaurants) {
     const dishes = Array.isArray(restaurant.dishes) ? restaurant.dishes : [];

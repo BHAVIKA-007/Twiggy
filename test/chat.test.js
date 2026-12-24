@@ -14,6 +14,7 @@ import {
   CHAT_SYSTEM_PROMPT,
   CHAT_TIMEOUT_MS,
   FIRST_OUTPUT_TIMEOUT_MS,
+  MAX_MODEL_SEARCH_OUTPUT_CHARACTERS,
   MAX_AGENT_STEPS,
   createChatRouter
 } from '../src/routes/chat.js';
@@ -541,7 +542,13 @@ test('chat calls an authenticated MCP tool and returns its result to the model',
       'view_cart'
     ]
   );
-  assert.match(JSON.stringify(model.doStreamCalls[1].prompt), /Paneer Roll/);
+  const toolContext = JSON.stringify(model.doStreamCalls[1].prompt);
+  assert.match(toolContext, /Paneer Roll/);
+  assert.match(toolContext, /quantity/);
+  assert.match(toolContext, /unitPrice/);
+  assert.match(toolContext, /lineTotal/);
+  assert.match(toolContext, /total/);
+  assert.match(toolContext, /180/);
   assert.match(response.text, /tool-input-available/);
   assert.match(response.text, /tool-output-available/);
   assert.match(response.text, /Your cart has one Paneer Roll/);
@@ -549,57 +556,34 @@ test('chat calls an authenticated MCP tool and returns its result to the model',
   assert.doesNotMatch(timings.join(' '), /What is in my cart|chat-test-token/);
 });
 
-test('chat compacts search results only for the model and logs token counts', async () => {
+test('model search compaction unwraps a full MCP result and keeps 10 by 3 options bounded', async () => {
+  const restaurants = Array.from({ length: 10 }, (_, restaurantIndex) => ({
+    id: `R${String(restaurantIndex + 1).padStart(3, '0')}`,
+    name: `Fixture Restaurant ${restaurantIndex + 1}`,
+    description: 'PRIVATE_DESCRIPTION_SENTINEL',
+    city: 'Bengaluru',
+    cuisine: 'North Indian',
+    rating: 4.9 - restaurantIndex / 10,
+    is_open: true,
+    status: 'open',
+    dishes: Array.from({ length: 3 }, (_, dishIndex) => ({
+      id: `D${String(restaurantIndex * 3 + dishIndex + 1).padStart(3, '0')}`,
+      restaurant_id: `R${String(restaurantIndex + 1).padStart(3, '0')}`,
+      name: `Fixture Dish ${restaurantIndex + 1}-${dishIndex + 1}`,
+      price: 100 + dishIndex,
+      spice_level: dishIndex + 1,
+      eta_minutes: 25 + dishIndex,
+      veg_type: 'veg',
+      allergens: dishIndex === 1 ? ['peanut', null] : [],
+      prep_minutes: 15 + dishIndex,
+      jain_friendly: true,
+      rating: 4.5
+    }))
+  }));
   const searchOutput = {
-    restaurants: [
-      {
-        id: 'R001',
-        name: 'Test Restaurant',
-        description: 'PRIVATE_DESCRIPTION_SENTINEL',
-        status: 'open',
-        dishes: [
-          {
-            id: 'D001',
-            restaurant_id: 'R001',
-            name: 'First dish',
-            price: 100,
-            spice_level: 1,
-            eta_minutes: 20,
-            veg_type: 'veg',
-            allergens: [],
-            jain_friendly: true,
-            prep_minutes: 15,
-            rating: 4.5
-          },
-          {
-            id: 'D002',
-            restaurant_id: 'R001',
-            name: 'Second dish',
-            price: 200,
-            spice_level: 2,
-            eta_minutes: 25,
-            veg_type: 'veg',
-            allergens: ['peanut', null],
-            jain_friendly: false,
-            prep_minutes: 20,
-            rating: 4.2
-          },
-          {
-            id: 'D003',
-            restaurant_id: 'R001',
-            name: 'Third dish',
-            price: 300,
-            spice_level: 3,
-            eta_minutes: 30,
-            veg_type: 'veg',
-            allergens: [],
-            jain_friendly: false,
-            prep_minutes: 25,
-            rating: 4.1
-          }
-        ]
-      }
-    ]
+    content: [{ type: 'text', text: JSON.stringify({ restaurants }) }],
+    structuredContent: { restaurants },
+    isError: false
   };
   const names = [
     'add_to_cart',
@@ -643,38 +627,39 @@ test('chat compacts search results only for the model and logs token counts', as
         });
 
         assert.strictEqual(fullResult, searchOutput);
-        assert.equal(fullResult.restaurants[0].description, 'PRIVATE_DESCRIPTION_SENTINEL');
-        assert.deepEqual(modelOutput, {
-          type: 'json',
-          value: {
-            restaurants: [
-              {
-                id: 'R001',
-                name: 'Test Restaurant',
-                dishes: [
-                  {
-                    id: 'D001',
-                    name: 'First dish',
-                    price: 100,
-                    spice_level: 1,
-                    eta_minutes: 20,
-                    veg_type: 'veg',
-                    allergens: []
-                  },
-                  {
-                    id: 'D002',
-                    name: 'Second dish',
-                    price: 200,
-                    spice_level: 2,
-                    eta_minutes: 25,
-                    veg_type: 'veg',
-                    allergens: ['peanut']
-                  }
-                ]
-              }
-            ]
+        assert.equal(fullResult.structuredContent.restaurants.length, 10);
+        assert.equal(fullResult.structuredContent.restaurants[0].dishes.length, 3);
+        assert.equal(modelOutput.type, 'text');
+        assert.match(
+          modelOutput.value,
+          /^Restaurant R001 \| Fixture Restaurant 1 \| Bengaluru \| North Indian \| rating 4.9 \| status open/
+        );
+        for (const restaurant of restaurants) {
+          assert.ok(
+            modelOutput.value.includes(
+              `Restaurant ${restaurant.id} | ${restaurant.name} | ${restaurant.city} | ${restaurant.cuisine} | rating ${restaurant.rating} | status ${restaurant.status}`
+            )
+          );
+          for (const dish of restaurant.dishes) {
+            const allergens = dish.allergens.filter(
+              (allergen) => typeof allergen === 'string'
+            );
+            assert.ok(
+              modelOutput.value.includes(
+                `Dish ${dish.id} | ${dish.name} | price ${dish.price} | spice ${dish.spice_level} | veg ${dish.veg_type} | allergens ${allergens.length ? allergens.join(', ') : 'none'} | prep ${dish.prep_minutes} min | ETA ${dish.eta_minutes} min`
+              )
+            );
           }
-        });
+        }
+        assert.match(modelOutput.value, /allergens peanut/);
+        assert.doesNotMatch(
+          modelOutput.value,
+          /PRIVATE_DESCRIPTION_SENTINEL|restaurant_id|jain_friendly|null/
+        );
+        assert.equal(modelOutput.value.split('\n').length, 40);
+        assert.ok(
+          modelOutput.value.length < MAX_MODEL_SEARCH_OUTPUT_CHARACTERS
+        );
         response.status(200);
         response.setHeader('Content-Type', 'text/event-stream');
         response.write('data: [DONE]\n\n');
@@ -690,13 +675,16 @@ test('chat compacts search results only for the model and logs token counts', as
 });
 
 test('model compaction leaves full search results in the streamed tool output', async () => {
-  const searchOutput = {
-    restaurants: [
+  const restaurants = [
       {
         id: 'R001',
         name: 'Test Restaurant',
         description: 'PRIVATE_DESCRIPTION_SENTINEL',
         city: 'Pune',
+        cuisine: 'Indian',
+        rating: 4.5,
+        is_open: true,
+        status: 'open',
         dishes: [
           {
             id: 'D001',
@@ -739,7 +727,11 @@ test('model compaction leaves full search results in the streamed tool output', 
           }
         ]
       }
-    ]
+    ];
+  const searchOutput = {
+    content: [{ type: 'text', text: JSON.stringify({ restaurants }) }],
+    structuredContent: { restaurants },
+    isError: false
   };
   const mcpTools = Object.fromEntries(
     [
@@ -796,9 +788,10 @@ test('model compaction leaves full search results in the streamed tool output', 
   assert.match(response.text, /D003/);
   assert.match(modelToolContext, /First dish/);
   assert.match(modelToolContext, /Second dish/);
+  assert.match(modelToolContext, /Third dish/);
   assert.match(modelToolContext, /peanut/);
   assertNoNullArrayItems(parsedModelToolContext);
-  assert.doesNotMatch(modelToolContext, /PRIVATE_DESCRIPTION_SENTINEL|D003|restaurant_id|prep_minutes|jain_friendly/);
+  assert.doesNotMatch(modelToolContext, /PRIVATE_DESCRIPTION_SENTINEL|restaurant_id|prep_minutes|jain_friendly|null/);
 });
 
 test('chat rotates one rate-limited key and cools it down for later requests', async () => {
@@ -1117,6 +1110,10 @@ test('place_order cannot run in the same request as its preview', async (t) => {
   assert.equal(response.status, 200);
   assert.match(response.text, /tool-output-available/);
   assert.match(response.text, /tool-approval-request/);
+  assert.match(
+    JSON.stringify(model.doStreamCalls[1].prompt),
+    /same-request-preview/
+  );
   assert.equal(placeOrderCalls, 0);
 });
 
@@ -1247,18 +1244,26 @@ test('a current low-value affirmative message authorizes one placement', async (
       mcpUrl,
       model,
       placeOrderService: async (userId, confirmationId, options) => {
-      placeOrderCalls.push({ userId, confirmationId, options });
-      return {
-        orderId: 'approved-order',
-        confirmationId,
-        restaurantId: 'R001',
-        items: [],
-        total: 100,
-        etaMinutes: 20,
-        destination: { city: 'Bengaluru', lat: 12.9, lng: 77.6 },
-        status: 'PLACED',
-        createdAt: new Date().toISOString()
-      };
+        placeOrderCalls.push({ userId, confirmationId, options });
+        return {
+          orderId: 'approved-order',
+          confirmationId,
+          restaurantId: 'R001',
+          items: [
+            {
+              dishId: 'D0001',
+              name: 'Paneer Roll',
+              quantity: 2,
+              unitPrice: 50,
+              lineTotal: 100
+            }
+          ],
+          total: 100,
+          etaMinutes: 20,
+          destination: { city: 'Bengaluru', lat: 12.9, lng: 77.6 },
+          status: 'PLACED',
+          createdAt: new Date().toISOString()
+        };
       }
     }),
     [userMessage('Yes, place my order.', 'low-value-affirmative')]
@@ -1266,6 +1271,13 @@ test('a current low-value affirmative message authorizes one placement', async (
 
   assert.equal(response.status, 200);
   assert.match(response.text, /Your order is placed/);
+  const placementContext = JSON.stringify(model.doStreamCalls[1].prompt);
+  assert.match(placementContext, /approved-order/);
+  assert.match(placementContext, /Paneer Roll/);
+  assert.match(placementContext, /quantity/);
+  assert.match(placementContext, /unitPrice/);
+  assert.match(placementContext, /lineTotal/);
+  assert.match(placementContext, /etaMinutes/);
   assert.equal(placeOrderCalls.length, 1);
   assert.equal(placeOrderCalls[0].options.confirmHighValue, false);
   assert.equal(mcpPlaceOrderCalls, 0);
@@ -1678,11 +1690,15 @@ test('chat emits a text fallback when the final summary is empty', async (t) => 
 });
 
 test('empty summaries fall back to the latest search options and mark the reply', async () => {
-  const searchOutput = {
-    restaurants: [
+  const restaurants = [
       {
         id: 'R001',
         name: 'Pune Kitchen',
+        description: 'PRIVATE_DESCRIPTION_SENTINEL',
+        city: 'Pune',
+        cuisine: 'Indian',
+        rating: 4.5,
+        status: 'open',
         dishes: [
           {
             id: 'D0001',
@@ -1691,11 +1707,16 @@ test('empty summaries fall back to the latest search options and mark the reply'
             eta_minutes: 24,
             spice_level: 1,
             veg_type: 'veg',
-            allergens: ['peanut']
+            allergens: ['peanut'],
+            prep_minutes: 20
           }
         ]
       }
-    ]
+    ];
+  const searchOutput = {
+    content: [{ type: 'text', text: JSON.stringify({ restaurants }) }],
+    structuredContent: { restaurants },
+    isError: false
   };
   const toolNames = [
     'add_to_cart',
@@ -1738,6 +1759,7 @@ test('empty summaries fall back to the latest search options and mark the reply'
     .post('/api/chat')
     .set('Authorization', `Bearer ${token}`)
     .set('x-twiggy-eval-metrics', '1')
+    .set('x-twiggy-replay-metrics', '1')
     .send(uiChatRequest([userMessage('Find Paneer Roll')]));
 
   assert.equal(response.status, 200);
@@ -1749,6 +1771,15 @@ test('empty summaries fall back to the latest search options and mark the reply'
     .map((line) => JSON.parse(line.slice(6)))
     .find((event) => event.type === 'finish');
   assert.equal(finish.messageMetadata.twiggyEval.fallbackReply, true);
+  const searchTrace = finish.messageMetadata.twiggyReplay.steps[0].toolResults[0];
+  assert.equal(searchTrace.tool, 'search_restaurants');
+  assert.match(searchTrace.modelFacingText, /D0001 \| Paneer Roll \| price 180/);
+  assert.match(searchTrace.modelFacingText, /Pune Kitchen/);
+  assert.doesNotMatch(searchTrace.modelFacingText, /PRIVATE_DESCRIPTION_SENTINEL/);
+  assert.doesNotMatch(
+    JSON.stringify(finish.messageMetadata.twiggyReplay),
+    /PRIVATE_DESCRIPTION_SENTINEL/
+  );
 });
 
 test('empty model steps log only finish reason, metadata keys, and step number', async (t) => {
@@ -2115,11 +2146,11 @@ test('chat categorizes MCP connection failures and hides their messages', async 
   );
 });
 
-test('chat categorizes MCP tool errors and hides tool result text', async (t) => {
+test('chat gives the MCP tool error message to the model while redacting the UI error', async (t) => {
   const { entries, logger } = failureLogger();
   const mcpUrl = await startMcpServer(t, {
     viewCartService: async () => {
-      throw new Error('PRIVATE_TOOL_ERROR_SENTINEL');
+      throw new Error('Cart data is temporarily unavailable; retry in a moment.');
     }
   });
   const model = new MockLanguageModelV3({
@@ -2128,7 +2159,7 @@ test('chat categorizes MCP tool errors and hides tool result text', async (t) =>
         [toolCallChunk('view_cart', {})],
         'tool-calls'
       ),
-      createStream(textChunks('The cart could not be loaded.'))
+      createStream(textChunks('The cart is unavailable; please try again.'))
     ]
   });
   const response = await postChat(
@@ -2142,12 +2173,17 @@ test('chat categorizes MCP tool errors and hides tool result text', async (t) =>
   );
 
   assert.equal(response.status, 200);
-  assert.match(response.text, /tool_error/);
+  assert.equal(model.doStreamCalls.length, 2);
+  assert.match(
+    JSON.stringify(model.doStreamCalls[1].prompt),
+    /Cart data is temporarily unavailable; retry in a moment/
+  );
+  assert.match(response.text, /The cart is unavailable/);
   assert.match(entries.join(' '), /"category":"tool_error"/);
   assert.match(entries.join(' '), /"message":"MCP tool execution failed"/);
   assert.doesNotMatch(
     `${response.text} ${entries.join(' ')}`,
-    /PRIVATE_|chat-test-token|Show my cart/
+    /Cart data is temporarily unavailable|chat-test-token|Show my cart/
   );
 });
 
@@ -2184,6 +2220,10 @@ test('system prompt requires the user language without changing policy', () => {
     CHAT_SYSTEM_PROMPT.includes(
       "Reply in the language of the user's latest message. Default to English; use Hinglish written in Roman script only when the latest message is written in Hinglish. Diet, allergen, budget, and confirmation rules never change with language."
     )
+  );
+  assert.match(
+    CHAT_SYSTEM_PROMPT,
+    /Once a search returns results that fit the request, do not repeat the search.*choose the best match by highest restaurant rating, then lowest dish price.*add it to the cart, and show the preview/i
   );
 });
 

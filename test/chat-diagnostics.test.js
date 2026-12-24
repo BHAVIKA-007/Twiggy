@@ -50,6 +50,7 @@ test('replay step keeps diagnostics and sizes while sanitizing message lists and
       toolCalls: [
         {
           toolName: 'search_restaurants',
+          toolCallId: 'search-call',
           input: JSON.stringify({
             city: 'Pune',
             query: 'Paneer',
@@ -58,18 +59,53 @@ test('replay step keeps diagnostics and sizes while sanitizing message lists and
         },
         {
           toolName: 'place_order',
+          toolCallId: 'approval-call',
           input: { confirmation_id: 'PRIVATE_CONFIRMATION', confirm_high_value: true }
         }
       ],
       toolResults: [
         {
           toolName: 'search_restaurants',
+          toolCallId: 'search-call',
           output: { restaurants: [{ name: 'Pune Kitchen' }] }
         }
       ],
       request: { body: requestBody }
     },
-    1
+    1,
+    {
+      modelFacingToolResults: new Map([
+        [
+          'search-call',
+          {
+            text: JSON.stringify({
+              restaurants: [
+                {
+                  name: 'Pune Kitchen',
+                  description: 'PRIVATE_DESCRIPTION_SENTINEL'
+                }
+              ]
+            })
+          }
+        ]
+      ])
+    }
+  );
+  const errorStep = createReplayStep(
+    {
+      finishReason: 'tool-calls',
+      rawFinishReason: 'STOP',
+      toolCalls: [
+        { toolName: 'view_cart', toolCallId: 'error-call', input: {} }
+      ],
+      toolResults: []
+    },
+    2,
+    {
+      modelFacingToolResults: new Map([
+        ['error-call', { text: 'Cart is temporarily unavailable.', isError: true }]
+      ])
+    }
   );
   const serialized = JSON.stringify(step);
 
@@ -83,11 +119,26 @@ test('replay step keeps diagnostics and sizes while sanitizing message lists and
   assert.equal(step.toolCalls[0].arguments.query, 'Paneer');
   assert.equal(step.toolCalls[1].arguments.confirmation_id, '[REDACTED]');
   assert.equal(step.toolResults[0].tool, 'search_restaurants');
+  assert.equal(
+    step.toolResults[0].modelFacingText,
+    '{"restaurants":[{"name":"Pune Kitchen"}]}'
+  );
+  assert.deepEqual(errorStep.toolResults, [
+    {
+      tool: 'view_cart',
+      size: {
+        characters: 'Cart is temporarily unavailable.'.length,
+        approximateTokens: 8
+      },
+      modelFacingText: 'Cart is temporarily unavailable.',
+      isError: true
+    }
+  ]);
   assert.doesNotMatch(
-    serialized,
+    `${serialized}${JSON.stringify(errorStep)}`,
     /PRIVATE_DESCRIPTION|PRIVATE_API_KEY|PRIVATE_CONFIRMATION|must not be copied/
   );
-  assert.doesNotMatch(serialized, /null/);
+  assert.doesNotMatch(`${serialized}${JSON.stringify(errorStep)}`, /null/);
 });
 
 test('deterministic fallback follows English by default and Hinglish only when written', () => {

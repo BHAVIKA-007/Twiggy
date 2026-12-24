@@ -35,7 +35,9 @@ function replayFixture() {
         toolResults: [
           {
             tool: 'search_restaurants',
-            size: { characters: 400, approximateTokens: 100 }
+            size: { characters: 400, approximateTokens: 100 },
+            modelFacingText:
+              '{"restaurants":[{"name":"Pune Kitchen","description":"PRIVATE_DESCRIPTION_SENTINEL"}]}'
           }
         ],
         promptSizes: {
@@ -86,6 +88,8 @@ test('replay summary shows finish details, warnings, usage, tools, and prompt si
   assert.match(markdown, /Tool calls:/);
   assert.match(markdown, /system 1000 chars/);
   assert.match(markdown, /search_restaurants/);
+  assert.match(markdown, /Model-facing text:/);
+  assert.match(markdown, /Pune Kitchen/);
 });
 
 test('replay artifacts sanitize credentials, emails, descriptions, and confirmations', async () => {
@@ -102,6 +106,10 @@ test('replay artifacts sanitize credentials, emails, descriptions, and confirmat
       /PRIVATE_API_KEY|PRIVATE_CONFIRMATION|PRIVATE_DESCRIPTION_SENTINEL|user@example\.test/
     );
     assert.match(json, /"inputTokens": 10/);
+    assert.deepEqual(
+      JSON.parse(JSON.parse(json).steps[0].toolResults[0].modelFacingText),
+      { restaurants: [{ name: 'Pune Kitchen' }] }
+    );
     assert.match(serialized, /REDACTED_EMAIL/);
     assert.match(markdown, /Final step message list/);
   } finally {
