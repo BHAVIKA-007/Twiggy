@@ -141,7 +141,7 @@ Open the local URL printed by Vite (normally `http://localhost:5173`). Vite prox
 
 ## 14. MCP server setup
 
-The MCP server is mounted by the Express backend; it is not a separate process. Start the backend, obtain a bearer token as in section 17, and connect an MCP client to `http://localhost:3000/mcp` using Streamable HTTP and the `Authorization: Bearer &lt;token&gt;` header. See section 18 for MCP Inspector.
+The MCP server is mounted by the Express backend; it is not a separate process. Start the backend, obtain a bearer token as in section 17, and connect an MCP client to `http://localhost:3000/mcp` using Streamable HTTP and the `Authorization: Bearer <token>` header. See section 18 for MCP Inspector.
 
 ## 15. Environment variables
 
@@ -167,8 +167,8 @@ The optional `MCP_URL` setting is not in `.env.example`; it can override the cha
 ## 16. Test access
 
 - **Live app:** https://twiggy-9i89.onrender.com (the first load can take up to a minute on the free tier).
-- **Demo login:** email `&lt;demo email&gt;`, password `&lt;demo password&gt;` (a throwaway account for this project; profile: vegetarian, no allergens, Bengaluru, budget 500). Logging in again replaces that account's earlier token.
-- **MCP endpoint:** `https://twiggy-9i89.onrender.com/mcp` with header `Authorization: Bearer &lt;token&gt;`.
+- **Demo login:** email <demo email>`, password `<demo password>` (a throwaway account for this project; profile: vegetarian, no allergens, Bengaluru, budget 500). Logging in again replaces that account's earlier token.
+- **MCP endpoint:** `https://twiggy-9i89.onrender.com/mcp` with header `Authorization: Bearer <token>`.
 - **Test token:** `POST /api/eval/token` with `{"diet":"veg","allergens":[],"city":"Bengaluru","budget":500}` returns `{"token": "..."}`. Each call creates a fresh user that can complete a full order.
 
 ## 18. Connecting with MCP Inspector
@@ -182,7 +182,7 @@ npx -y @modelcontextprotocol/inspector@latest
 In Inspector, select **Streamable HTTP** transport and set:
 
 - **URL:** `https://twiggy-9i89.onrender.com/mcp`
-- **Header:** `Authorization: Bearer &lt;token&gt;` (use the value held in `$token`)
+- **Header:** `Authorization: Bearer <token>` (use the value held in `$token`)
 
 For a local app, use `http://localhost:3000/mcp` instead. The first request to the hosted service may be slow while Render wakes up.
 
@@ -223,20 +223,20 @@ Examples below are illustrative. IDs and returned data depend on the seeded data
 ### 6. `place_order`
 
 - **Purpose:** Place the cart using a valid, unexpired preview confirmation ID. For totals above ₹2000, `confirm_high_value` must be true.
-- **Example input:** `{"confirmation_id":"&lt;id from preview&gt;","confirm_high_value":false}`
+- **Example input:** `{"confirmation_id":"<id from preview>","confirm_high_value":false}`
 - **Example output shape:** order and confirmation IDs, restaurant ID, items, total, ETA, destination, `status:"PLACED"`, and creation time.
 - **Important:** Placement fails without a valid confirmation ID. Direct MCP clients must explicitly satisfy the tool's high-value confirmation input; Genie's separate human-approval flow also requires the user's affirmative approval and server-issued authorization.
 
 ### 7. `track_order`
 
 - **Purpose:** Retrieve an order belonging to the authenticated user.
-- **Example input:** `{"order_id":"&lt;order id&gt;"}` 
+- **Example input:** `{"order_id":"<order id>"}`
 - **Example output shape:** order, restaurant, items, delivery, total, ETA, status, and timestamps.
 
 ### 8. `cancel_order`
 
 - **Purpose:** Cancel an owned order while it is in a cancellable state.
-- **Example input:** `{"order_id":"&lt;order id&gt;"}` 
+- **Example input:** `{"order_id":"<order id>"}` 
 - **Example output shape:** the tracked-order fields, including `CANCELLED` status and `cancelledAt` when present.
 
 ## 20. Feature status
