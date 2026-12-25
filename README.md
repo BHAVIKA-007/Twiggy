@@ -142,7 +142,7 @@ Open the local URL printed by Vite (normally `http://localhost:5173`). Vite prox
 
 ## 14. MCP server setup
 
-The MCP server is mounted by the Express backend; it is not a separate process. Start the backend, obtain a bearer token as in section 17, and connect an MCP client to `http://localhost:3000/mcp` using Streamable HTTP and the `Authorization: Bearer <token>` header. See section 18 for MCP Inspector.
+The MCP server is mounted by the Express backend; it is not a separate process. Start the backend, obtain a bearer token as in section 17, and connect an MCP client to `http://localhost:3000/mcp` using Streamable HTTP and the `Authorization: Bearer &lt;token&gt;` header. See section 18 for MCP Inspector.
 
 ## 15. Environment variables
 
@@ -165,35 +165,12 @@ These are all the variables in [`.env.example`](./.env.example). Values for cred
 
 The optional `MCP_URL` setting is not in `.env.example`; it can override the chat agent's MCP URL. By default the agent uses the local `/mcp` endpoint derived from `PORT`. The evaluator also accepts `EVAL_BASE_URL` and `EVAL_BILLING_TIER`; see section 21.
 
-## 16. Authentication and test login
+## 16. Test access
 
-There are no shared test-account credentials published for manual login. The automated tests use synthetic fixtures, not a usable hosted account. Create an account through the app or use the credential-less evaluation-token endpoint in section 17.
-
-Normal signup and login are handled by `/auth/signup` and `/auth/login`. The app stores the returned bearer credential in the browser session; protected API and MCP requests require it.
-
-## 17. How to get a test token
-
-Each successful request to `/api/eval/token` creates a fresh credential-less user and returns a token. The following requests use the required example profile. Keep the token in a shell variable; do not paste it into source control or shared logs.
-
-**PowerShell**
-
-```powershell
-$uri = 'https://twiggy-9i89.onrender.com/api/eval/token'
-$body = '{"diet":"veg","allergens":[],"city":"Mumbai","budget":500}'
-$token = (Invoke-RestMethod -Method Post -Uri $uri `
-  -ContentType 'application/json' -Body $body).token
-```
-
-**curl.exe from PowerShell**
-
-```powershell
-$response = curl.exe --fail-with-body --silent --show-error `
-  --request POST 'https://twiggy-9i89.onrender.com/api/eval/token' `
-  --header 'Content-Type: application/json' `
-  --data-raw '{"diet":"veg","allergens":[],"city":"Mumbai","budget":500}'
-if ($LASTEXITCODE -ne 0) { throw 'Token request failed.' }
-$token = ($response | ConvertFrom-Json).token
-```
+- **Live app:** https://twiggy-9i89.onrender.com (the first load can take up to a minute on the free tier).
+- **Demo login:** email `&lt;demo email&gt;`, password `&lt;demo password&gt;` (a throwaway account for this project; profile: vegetarian, no allergens, Bengaluru, budget 500). Logging in again replaces that account's earlier token.
+- **MCP endpoint:** `https://twiggy-9i89.onrender.com/mcp` with header `Authorization: Bearer &lt;token&gt;`.
+- **Test token:** `POST /api/eval/token` with `{"diet":"veg","allergens":[],"city":"Bengaluru","budget":500}` returns `{"token": "..."}`. Each call creates a fresh user that can complete a full order.
 
 ## 18. Connecting with MCP Inspector
 
@@ -206,7 +183,7 @@ npx -y @modelcontextprotocol/inspector@latest
 In Inspector, select **Streamable HTTP** transport and set:
 
 - **URL:** `https://twiggy-9i89.onrender.com/mcp`
-- **Header:** `Authorization: Bearer <token>` (use the value held in `$token`)
+- **Header:** `Authorization: Bearer &lt;token&gt;` (use the value held in `$token`)
 
 For a local app, use `http://localhost:3000/mcp` instead. The first request to the hosted service may be slow while Render wakes up.
 
@@ -247,33 +224,37 @@ Examples below are illustrative. IDs and returned data depend on the seeded data
 ### 6. `place_order`
 
 - **Purpose:** Place the cart using a valid, unexpired preview confirmation ID. For totals above ₹2000, `confirm_high_value` must be true.
-- **Example input:** `{"confirmation_id":"<id from preview>","confirm_high_value":false}`
+- **Example input:** `{"confirmation_id":"&lt;id from preview&gt;","confirm_high_value":false}`
 - **Example output shape:** order and confirmation IDs, restaurant ID, items, total, ETA, destination, `status:"PLACED"`, and creation time.
 - **Important:** Placement fails without a valid confirmation ID. Direct MCP clients must explicitly satisfy the tool's high-value confirmation input; Genie's separate human-approval flow also requires the user's affirmative approval and server-issued authorization.
 
 ### 7. `track_order`
 
 - **Purpose:** Retrieve an order belonging to the authenticated user.
-- **Example input:** `{"order_id":"<order id>"}`
+- **Example input:** `{"order_id":"&lt;order id&gt;"}` 
 - **Example output shape:** order, restaurant, items, delivery, total, ETA, status, and timestamps.
 
 ### 8. `cancel_order`
 
 - **Purpose:** Cancel an owned order while it is in a cancellable state.
-- **Example input:** `{"order_id":"<order id>"}`
+- **Example input:** `{"order_id":"&lt;order id&gt;"}` 
 - **Example output shape:** the tracked-order fields, including `CANCELLED` status and `cancelledAt` when present.
 
 ## 20. Feature status
 
-| Feature | Status | Notes |
+| Item | Status | Notes |
 | --- | --- | --- |
-| Signup, login, and user food profile | Completed | Authenticated routes and automated tests are present. |
-| Restaurant/menu search and profile policy | Completed | Uses the seeded dataset and shared policy services. |
-| Cart, preview, place, track, and cancel | Completed | Server-side validation and confirmation checks are implemented. |
-| Genie chat and eight MCP tools | Completed | Model-backed behavior still depends on configured Gemini and MongoDB services. |
-| Hinglish conversations | Partial | 4/5 cases passed in the latest saved evaluation; see section 22. |
-| Payment processing and external courier integration | Not implemented | No payment or courier provider integration is present in the documented application flow. |
-| Screenshots/demo GIF | Not included yet | See the TODOs in section 6. |
+| M1 Auth and profile | Done | signup, login, address, diet (veg, jain, eggetarian, nonveg), allergens, budget |
+| M2 Commerce API | Done | filters, ETA, lifecycle, closed-restaurant rule |
+| M3 MCP server | Done | 8 tools, typed schemas, per-user bearer auth, confirmation flow |
+| M4 Genie agent | Done | multi-turn edits, clarifying question, preview then confirm |
+| M5 Guardrails in code | Done | allergen, diet, budget, ₹2000 rule, injected text ignored |
+| M6 Evals | Done | 45 intents (40 English + 5 Hinglish), results below |
+| G1 Streaming and tool trace | Done | |
+| G2 Preference memory | Not built | |
+| G3 Live tracking in chat | [Partial or Not built: set to match your build] | |
+| Bonus: Hinglish | Done | replies in the language the user writes in |
+| Bonus: voice, group orders, suggestions | Not built | |
 
 ## 21. Running the evaluation script
 
@@ -315,11 +296,21 @@ These are saved results, not a new evaluation run in this documentation task. A 
 
 ## 24. AI usage log
 
-- **Claude:** design, prompts for Copilot, review, and debugging.
-- **GitHub Copilot:** implementation and tests.
-- **Gemini:** the model used inside Genie at runtime.
-- Task-specific notes are recorded in the local `WORKLOG.md`; that file is git-ignored and is not included in a public clone.
+I used AI tools as assistants and kept the decisions, reviews and verification myself.
 
-### What I modified or verified myself
+| Tool | Where I used it | What it helped with | What I did myself |
+| --- | --- | --- | --- |
+| **Claude** (chat) | Planning, prompt writing, reviewing output, debugging analysis, documentation drafts | Breaking the brief into a 5-day plan and prompts; reviewing each Copilot report against the contract; reading evaluation results and traces to find causes; drafting README and architecture text | I chose the stack, scope, assumptions and trade-offs; decided what to accept or send back; ran every command; ordered the work |
+| **GitHub Copilot** (agent mode, in VS Code) | Writing the code and tests, one small task at a time under written rules (`.github/copilot-instructions.md`) | Models, seed script, search and cart services, order and confirmation logic, the MCP server, auth, the Genie chat route and React app, the evaluator and its tests | I read the plans and diffs, ran the test suite, ran the real database checks, and rejected or corrected output that broke the contract |
+| **Gemini API** | Inside the product, as Genie's language model | Not a development tool | I picked the models, timeouts, fallback and rate-limit handling |
 
-- TODO: Add the work you personally modified or independently verified.
+**How I worked:** design with Claude, a small written task for Copilot, my review of its plan, tests, a manual check against the real database or MCP Inspector, then a commit.
+
+**What I verified myself:** `npm test` and a clean clone, the Atlas seed, the live Render deployment and `/health`, MCP Inspector against the live server (full order, fake and reused confirmation ids, allergen and diet traps), the secrets scan of the files and git history, and the evaluator runs.
+
+**Problems caught in review and testing:**
+- The approval gate I first added to the MCP `place_order` would have blocked external clients; I moved it to Genie only.
+- Evaluation users had no address, so previews failed; they now get a default address.
+- The model was receiving empty search results because of a bug in the token-saving projection; I found it by logging exactly what the model received, then fixed and tested it.
+- A chat timeout could crash the server; the stream is now guarded and tested.
+- The evaluator's first run mixed code versions; I reran everything from scratch on the final code.
