@@ -64,9 +64,8 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the detailed diagrams, data model, 
 
 ## 6. Screenshots or demo GIF
 
-- TODO: Add a screenshot of the signup/profile screen.
-- TODO: Add a screenshot of restaurant discovery or the chat/order flow.
-- TODO: Add a short demo GIF showing preview and confirmed placement.
+<img width="940" height="536" alt="image" src="https://github.com/user-attachments/assets/57dcf285-02d9-4007-978a-2c08f810b8dc" />
+
 
 ## 7. Live application URL
 
