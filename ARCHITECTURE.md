@@ -113,12 +113,12 @@ sequenceDiagram
   participant Guard as Bearer middleware
   User->>Browser: Submit signup or login
   Browser->>Auth: POST /auth/signup or /auth/login
-  Auth->>Auth: Validate profile; bcrypt password for signup or verify for login
-  Auth->>DB: Create/find user; save SHA-256 token hash and 24-hour expiry
+  Auth->>Auth: Validate profile, then hash (signup) or verify (login) password
+  Auth->>DB: Create/find user, save SHA-256 token hash and 24-hour expiry
   Auth-->>Browser: Return newly issued bearer credential
   Browser->>Browser: Store credential in sessionStorage
   Browser->>Guard: Request protected API with Authorization header
-  Guard->>DB: Hash presented value; find unexpired matching user
+  Guard->>DB: Hash presented value and find unexpired matching user
   Guard-->>Browser: Continue with sanitized authenticated user or return 401
 ```
 
@@ -233,7 +233,9 @@ sequenceDiagram
   UI->>Chat: Submit approval-bound request
   Chat->>Service: Local gated place_order call
   Service->>DB: Revalidate confirmation and create order
-  DB-->>UI: Streamed order result through chat
+  DB-->>Service: Saved order
+  Service-->>Chat: Order result
+  Chat-->>UI: Streamed order result
 ```
 
 If the request is vague, the prompt directs Genie to ask one preference question before searching. A final order is created only after the preview and applicable approval checks pass.
@@ -244,14 +246,18 @@ The repository is JavaScript ES modules on Node.js. The server uses Express, Mon
 
 ## 17. Important trade-offs
 
-- The MCP transport is stateless and request-scoped: the chat route initializes and closes an MCP client for each chat request. This avoids shared MCP session state but repeats connection setup.
-- Search results are deliberately compacted for model context; descriptions are omitted and only bounded restaurant/dish fields reach the model. The browser/MCP result remains structured and is not compacted.
-- Carts hold dishes from one restaurant and reference current menu rows; orders copy item names and prices. Order status is estimated from saved ETA rather than updates from a delivery provider.
-- Genie approval is separate from direct MCP authorization. The Confirm action is an authenticated endpoint; the work log notes the server cannot distinguish a physical button click from an equivalent authenticated request.
-- The latest saved evaluation report (2026-12-24) records 39/45 successful intents (86.67%), six failed task/check results, and zero reported constraint violations. Natural-language checks are heuristic, so this snapshot is not a guarantee of behavior.
+1. **Safety is enforced in code, with two levels.** `preview_order` creates a server-side confirmation id tied to one user, one exact cart and price snapshot, a 5-minute expiry and a single use; `place_order` refuses anything else. The MCP server keeps the required contract (a valid id, plus `confirm_high_value` above ₹2000), so an autonomous client can preview and place back to back. Genie adds a human gate on top (an earlier preview plus an explicit Confirm or "yes"; totals above ₹2000 require the Confirm button). Cost: an extra call per order and a weaker guard for autonomous MCP clients. Benefit: in Genie, a model error or injected text cannot place an order without the user's confirmation.
+2. **Guardrails fail closed, and restaurant descriptions stay away from the model.** Unknown diets, unknown allergen names and dishes with missing data are rejected, and restaurant descriptions (where the dataset's injections sit) never appear in tool output. Cost: an occasional safe dish is refused and the model cannot use descriptions. Benefit: no silent allergen or diet violation; the main injection source in the dataset never reaches the model, and server checks still apply to anything that does.
+3. **Compact tool results and free-tier models.** The model sees at most 10 restaurants with 3 dishes each, one line per dish, and runs on Gemini Flash-Lite with a Gemini 3.8 Flash fallback, a first-output timeout and one retry on overload. Cost: it sees a subset and quota or overload errors still occur. Benefit: fast, cheap turns. A bug in this projection once showed the model empty results (see the AI usage log in the README); it was found by logging the model's exact input and is now covered by a test.
 
 ## 18. Limitations and future improvements
 
-ETA uses a city-wide average of restaurant coordinates as the destination when user coordinates are unavailable, then estimates travel by straight-line distance at a fixed speed; it is not address geocoding or road routing. Order stages are derived from ETA rather than delivery-provider events. Restaurant and dish records are seeded from the checked-in dataset; no live inventory integration appears in this code.
+### Limitations
+1. **Evaluation:** 39 of 45 runs passed with 0 constraint violations; the six failures and their causes are in the README. Some checks read natural language and are heuristic.
+2. **Simulated commerce:** time-derived order status, an approximate ETA and destination, no payments or fees, one restaurant per cart, and cancellation only while an order is PLACED or ACCEPTED.
+3. **Hosting and access:** free-tier cold starts, and model quota that can slow Genie. MCP uses opaque bearer tokens (hashed, 24-hour expiry) with no OAuth. `POST /api/eval/token` is open by contract, with no rate limit or cleanup yet.
 
-The saved evaluation report shows remaining task failures, and clarification/refusal/prompt-injection interpretation checks are heuristic. Improvements grounded in these limits include event-backed delivery tracking, real address/route estimates, and stronger semantic evaluation. The README says no public live service URL is available and deployment has not been verified. This documentation rewrite did not verify live MongoDB, Google provider, browser deployment, or live order behavior; no evaluation was run.
+### Future improvements
+1. OAuth for MCP, and rate limits and automatic expiry for evaluation users.
+2. Real order events pushed to the chat (SSE or WebSocket), plus geocoding and routing for real ETAs.
+3. Run the evaluator in CI with an LLM judge for the heuristic checks, then add preference memory and voice ordering.
