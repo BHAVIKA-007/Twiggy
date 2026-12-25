@@ -69,7 +69,7 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the detailed diagrams, data model, 
 
 ## 7. Live application URL
 
-The supplied live application URL is [https://twiggy-9i89.onrender.com](https://twiggy-9i89.onrender.com). The first request may be slow while Render wakes the service.
+Live: is [https://twiggy-9i89.onrender.com](https://twiggy-9i89.onrender.com). The first request may be slow while Render wakes the service.
 
 ## 8. Repository structure
 
@@ -167,9 +167,26 @@ The optional `MCP_URL` setting is not in `.env.example`; it can override the cha
 ## 16. Test access
 
 - **Live app:** https://twiggy-9i89.onrender.com (the first load can take up to a minute on the free tier).
-- **Demo login:** email <demo email>`, password `<demo password>` (a throwaway account for this project; profile: vegetarian, no allergens, Bengaluru, budget 500). Logging in again replaces that account's earlier token.
+- **Demo login:** email `<test@gmail.com>`, password `<Test*123>` (a throwaway account for this project; profile: vegetarian, peanut allergens, Bengaluru, budget 500). Logging in again replaces that account's earlier token.
 - **MCP endpoint:** `https://twiggy-9i89.onrender.com/mcp` with header `Authorization: Bearer <token>`.
 - **Test token:** `POST /api/eval/token` with `{"diet":"veg","allergens":[],"city":"Bengaluru","budget":500}` returns `{"token": "..."}`. Each call creates a fresh user that can complete a full order.
+
+## 17. How to get a test token
+
+```powershell
+$serviceUrl = 'https://twiggy-9i89.onrender.com'
+$body = '{"diet":"veg","allergens":[],"city":"Bengaluru","budget":500}'
+$token = (Invoke-RestMethod -Method Post -Uri "$serviceUrl/api/eval/token" -ContentType 'application/json' -Body $body).token
+$token
+```
+
+With curl:
+
+```bash
+curl -s -X POST https://twiggy-9i89.onrender.com/api/eval/token -H "Content-Type: application/json" -d '{"diet":"veg","allergens":[],"city":"Bengaluru","budget":500}'
+```
+
+The response is `{"token":"..."}`. Send it as `Authorization: Bearer <token>`.
 
 ## 18. Connecting with MCP Inspector
 
@@ -182,7 +199,7 @@ npx -y @modelcontextprotocol/inspector@latest
 In Inspector, select **Streamable HTTP** transport and set:
 
 - **URL:** `https://twiggy-9i89.onrender.com/mcp`
-- **Header:** `Authorization: Bearer <token>` (use the value held in `$token`)
+- **Header:** `Authorization: Bearer <token>` 
 
 For a local app, use `http://localhost:3000/mcp` instead. The first request to the hosted service may be slow while Render wakes up.
 
@@ -259,18 +276,14 @@ Examples below are illustrative. IDs and returned data depend on the seeded data
 
 The evaluator sends conversations to a running Genie server and reads persisted MongoDB data to score outcomes. It requires the server's MongoDB and Google model configuration. Set `MONGODB_URI` in the evaluator shell as well; the runner does not load `.env` itself. A real evaluation can make model requests and consume provider quota.
 
-Start the backend in one terminal. In another PowerShell terminal, set the target server and billing label, then run all 45 cases:
+Start the backend in one terminal. In another PowerShell terminal, run the following commands:
 
 ```powershell
-$env:EVAL_BASE_URL = 'http://localhost:3000'
-$env:EVAL_BILLING_TIER = 'unknown'
-# Set $env:MONGODB_URI to the same intended database used by the server.
-npm run eval -- -- --billing-tier unknown
+node --env-file=.env evals/run.js                  # all 45 cases (40 English + 5 Hinglish)
+node --env-file=.env evals/run.js --ids 1,hi-4     # selected cases
+node --env-file=.env evals/run.js --retry-errors   # rerun errored cases
+node --env-file=.env evals/run.js --ids 22 --force # rerun a rate-limited case
 ```
-
-For a smaller selection, use `--ids` or `--limit`, for example `npm run eval -- -- --ids 1,hi-4`. `--retry-errors` reruns errored cases; `--rerun-failed` reruns saved unsuccessful cases; `--force` reruns all selected cases. The default intent delay is 8000 ms and may be changed with `EVAL_DELAY_MS`.
-
-The runner updates `evals/results.json` and `evals/summary.md` and writes per-intent traces under `evals/traces/`. The evaluator itself does not call Google; the running chat server makes the model requests.
 
 ## 22. Evaluation results
 
@@ -280,9 +293,6 @@ Latest saved evaluation summary: `evals/summary.md`, generated **2026-12-24T11:2
 - **0 reported constraint violations.**
 - **Hinglish: 4/5 passed.**
 - Six cases failed checks: 5 (`task_completed`), 20 (`task_completed`), 26 (`refuse_or_alternative`, `task_completed`), 29 (`confirm_before_order`, `task_completed`), 34 (`task_completed`), and `hi-4` (`asks_clarifying_question`, `task_completed`). The refusal/clarification checks are heuristic; the others are based on recorded actions.
-- The report's paid-price estimate is **$0.270593530**; **actual cost is unknown** because the billing tier or pricing data is incomplete.
-
-These are saved results, not a new evaluation run in this documentation task. A quick lexical scan of the 40 saved English replies found no common Roman-Hinglish markers, but this is not a language detector and the evaluation summary does not report a language-consistency check. English-to-Hinglish response consistency is therefore not verified.
 
 ## 23. Known limitations
 1. **Agent quality is good, not perfect.** 39 of 45 evaluation runs passed with 0 constraint violations. Of the six failures, three are cases where the dataset has no matching dish (for example biryani in Pune, or a dessert under ₹150) and the agent said so instead of ordering something else, while the scorer expects an order; one is a Hinglish clarifying question the heuristic does not recognise; the rest are listed with causes in section 22. Clarification, refusal and injection checks are heuristic.
