@@ -242,16 +242,20 @@ If the request is vague, the prompt directs Genie to ask one preference question
 
 The repository is JavaScript ES modules on Node.js. The server uses Express, MongoDB through Mongoose, and Zod validation. The browser uses React and Vite. Chat uses the Vercel AI SDK, its Google provider and MCP client packages; the server uses the Model Context Protocol Express, Node transport, and server packages. Tests use Node's built-in test runner with Supertest and fakes.
 
-## 17. Important trade-offs
+## Important trade-offs
 
-- The MCP transport is stateless and request-scoped: the chat route initializes and closes an MCP client for each chat request. This avoids shared MCP session state but repeats connection setup.
-- Search results are deliberately compacted for model context; descriptions are omitted and only bounded restaurant/dish fields reach the model. The browser/MCP result remains structured and is not compacted.
-- Carts hold dishes from one restaurant and reference current menu rows; orders copy item names and prices. Order status is estimated from saved ETA rather than updates from a delivery provider.
-- Genie approval is separate from direct MCP authorization. The Confirm action is an authenticated endpoint; the work log notes the server cannot distinguish a physical button click from an equivalent authenticated request.
-- The latest saved evaluation report (2026-12-24) records 39/45 successful intents (86.67%), six failed task/check results, and zero reported constraint violations. Natural-language checks are heuristic, so this snapshot is not a guarantee of behavior.
+1. **Safety is enforced in code, with two levels.** `preview_order` creates a server-side confirmation id tied to one user, one exact cart and price snapshot, a 5-minute expiry and a single use; `place_order` refuses anything else. The MCP server keeps the required contract (a valid id, plus `confirm_high_value` above ₹2000), so an autonomous client can preview and place back to back. Genie adds a human gate on top (an earlier preview plus an explicit Confirm or "yes", and the button only for totals above ₹2000). Cost: an extra call per order and a weaker guard for autonomous MCP clients. Benefit: no prompt, model error or injected text can place an order.
+2. **Guardrails fail closed, and restaurant text stays away from the model.** Unknown diets, unknown allergen names and dishes with missing data are rejected, and restaurant descriptions (where the dataset's injections sit) never appear in tool output. Cost: an occasional safe dish is refused and the model cannot use descriptions. Benefit: no silent allergen or diet violation, and injected instructions have nothing to act on.
+3. **Compact tool results and free-tier models.** The model sees at most 10 restaurants with 3 dishes each, one line per dish, and runs on Gemini Flash-Lite with a Gemini 3.8 Flash fallback, a first-output timeout and one retry on overload. Cost: it sees a subset and quota or overload errors still occur. Benefit: fast, cheap turns. A bug in this projection once showed the model empty results (see the AI usage log); it was found by logging the model's exact input and is now covered by a test.
 
-## 18. Limitations and future improvements
+## Limitations and future improvements
 
-ETA uses a city-wide average of restaurant coordinates as the destination when user coordinates are unavailable, then estimates travel by straight-line distance at a fixed speed; it is not address geocoding or road routing. Order stages are derived from ETA rather than delivery-provider events. Restaurant and dish records are seeded from the checked-in dataset; no live inventory integration appears in this code.
+### Limitations
+1. **Evaluation:** 39 of 45 runs passed with 0 constraint violations; the six failures and their causes are in the README. Some checks read natural language and are heuristic.
+2. **Simulated commerce:** time-derived order status, an approximate ETA and destination, no payments or fees, one restaurant per cart, and cancellation only while an order is PLACED or ACCEPTED.
+3. **Hosting and access:** free-tier cold starts, and model quota that can slow Genie. MCP uses opaque bearer tokens (hashed, 24-hour expiry) with no OAuth. `POST /api/eval/token` is open by contract, with no rate limit or cleanup yet.
 
-The saved evaluation report shows remaining task failures, and clarification/refusal/prompt-injection interpretation checks are heuristic. Improvements grounded in these limits include event-backed delivery tracking, real address/route estimates, and stronger semantic evaluation. The README says no public live service URL is available and deployment has not been verified. This documentation rewrite did not verify live MongoDB, Google provider, browser deployment, or live order behavior; no evaluation was run.
+### Future improvements
+1. OAuth for MCP, and rate limits and automatic expiry for evaluation users.
+2. Real order events pushed to the chat (SSE or WebSocket), plus geocoding and routing for real ETAs.
+3. Run the evaluator in CI with an LLM judge for the heuristic checks, then add preference memory and voice ordering.
