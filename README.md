@@ -64,13 +64,22 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the detailed diagrams, data model, 
 
 ## 6. Screenshots or demo GIF
 
-- TODO: Add a screenshot of the signup/profile screen.
-- TODO: Add a screenshot of restaurant discovery or the chat/order flow.
-- TODO: Add a short demo GIF showing preview and confirmed placement.
+**1. Login page**
+
+<img width="940" height="536" alt="Twiggy Genie login page" src="https://github.com/user-attachments/assets/57dcf285-02d9-4007-978a-2c08f810b8dc" />
+
+**2. Genie chat interface**
+
+<img width="897" height="488" alt="Twiggy Genie chat interface" src="https://github.com/user-attachments/assets/757fda23-a511-4726-9539-dcaddf09165d" />
+
+**3. MCP Inspector showing the available tools**
+
+<img width="587" height="449" alt="Twiggy Genie MCP Inspector" src="https://github.com/user-attachments/assets/72c446a2-78dd-4c46-bd53-8efa9a0a1404" />
+
 
 ## 7. Live application URL
 
-The supplied live application URL is [https://twiggy-9i89.onrender.com](https://twiggy-9i89.onrender.com). The first request may be slow while Render wakes the service.
+Live: is [https://twiggy-9i89.onrender.com](https://twiggy-9i89.onrender.com). The first request may be slow while Render wakes the service.
 
 ## 8. Repository structure
 
@@ -142,7 +151,7 @@ Open the local URL printed by Vite (normally `http://localhost:5173`). Vite prox
 
 ## 14. MCP server setup
 
-The MCP server is mounted by the Express backend; it is not a separate process. Start the backend, obtain a bearer token as in section 17, and connect an MCP client to `http://localhost:3000/mcp` using Streamable HTTP and the `Authorization: Bearer &lt;token&gt;` header. See section 18 for MCP Inspector.
+The MCP server is mounted by the Express backend; it is not a separate process. Start the backend, obtain a bearer token as in section 17, and connect an MCP client to `http://localhost:3000/mcp` using Streamable HTTP and the `Authorization: Bearer <token>` header. See section 18 for MCP Inspector.
 
 ## 15. Environment variables
 
@@ -168,9 +177,26 @@ The optional `MCP_URL` setting is not in `.env.example`; it can override the cha
 ## 16. Test access
 
 - **Live app:** https://twiggy-9i89.onrender.com (the first load can take up to a minute on the free tier).
-- **Demo login:** email `&lt;demo email&gt;`, password `&lt;demo password&gt;` (a throwaway account for this project; profile: vegetarian, no allergens, Bengaluru, budget 500). Logging in again replaces that account's earlier token.
-- **MCP endpoint:** `https://twiggy-9i89.onrender.com/mcp` with header `Authorization: Bearer &lt;token&gt;`.
+- **Demo login:** email `<test@gmail.com>`, password `<Test*123>` (a throwaway account for this project; profile: vegetarian, peanut allergens, Bengaluru, budget 500). Logging in again replaces that account's earlier token.
+- **MCP endpoint:** `https://twiggy-9i89.onrender.com/mcp` with header `Authorization: Bearer <token>`.
 - **Test token:** `POST /api/eval/token` with `{"diet":"veg","allergens":[],"city":"Bengaluru","budget":500}` returns `{"token": "..."}`. Each call creates a fresh user that can complete a full order.
+
+## 17. How to get a test token
+
+```powershell
+$serviceUrl = 'https://twiggy-9i89.onrender.com'
+$body = '{"diet":"veg","allergens":[],"city":"Bengaluru","budget":500}'
+$token = (Invoke-RestMethod -Method Post -Uri "$serviceUrl/api/eval/token" -ContentType 'application/json' -Body $body).token
+$token
+```
+
+With curl:
+
+```bash
+curl -s -X POST https://twiggy-9i89.onrender.com/api/eval/token -H "Content-Type: application/json" -d '{"diet":"veg","allergens":[],"city":"Bengaluru","budget":500}'
+```
+
+The response is `{"token":"..."}`. Send it as `Authorization: Bearer <token>`.
 
 ## 18. Connecting with MCP Inspector
 
@@ -183,7 +209,7 @@ npx -y @modelcontextprotocol/inspector@latest
 In Inspector, select **Streamable HTTP** transport and set:
 
 - **URL:** `https://twiggy-9i89.onrender.com/mcp`
-- **Header:** `Authorization: Bearer &lt;token&gt;` (use the value held in `$token`)
+- **Header:** `Authorization: Bearer <token>` 
 
 For a local app, use `http://localhost:3000/mcp` instead. The first request to the hosted service may be slow while Render wakes up.
 
@@ -224,20 +250,20 @@ Examples below are illustrative. IDs and returned data depend on the seeded data
 ### 6. `place_order`
 
 - **Purpose:** Place the cart using a valid, unexpired preview confirmation ID. For totals above ₹2000, `confirm_high_value` must be true.
-- **Example input:** `{"confirmation_id":"&lt;id from preview&gt;","confirm_high_value":false}`
+- **Example input:** `{"confirmation_id":"<id from preview>","confirm_high_value":false}`
 - **Example output shape:** order and confirmation IDs, restaurant ID, items, total, ETA, destination, `status:"PLACED"`, and creation time.
 - **Important:** Placement fails without a valid confirmation ID. Direct MCP clients must explicitly satisfy the tool's high-value confirmation input; Genie's separate human-approval flow also requires the user's affirmative approval and server-issued authorization.
 
 ### 7. `track_order`
 
 - **Purpose:** Retrieve an order belonging to the authenticated user.
-- **Example input:** `{"order_id":"&lt;order id&gt;"}` 
+- **Example input:** `{"order_id":"<order id>"}`
 - **Example output shape:** order, restaurant, items, delivery, total, ETA, status, and timestamps.
 
 ### 8. `cancel_order`
 
 - **Purpose:** Cancel an owned order while it is in a cancellable state.
-- **Example input:** `{"order_id":"&lt;order id&gt;"}` 
+- **Example input:** `{"order_id":"<order id>"}` 
 - **Example output shape:** the tracked-order fields, including `CANCELLED` status and `cancelledAt` when present.
 
 ## 20. Feature status
@@ -252,7 +278,7 @@ Examples below are illustrative. IDs and returned data depend on the seeded data
 | M6 Evals | Done | 45 intents (40 English + 5 Hinglish), results below |
 | G1 Streaming and tool trace | Done | |
 | G2 Preference memory | Not built | |
-| G3 Live tracking in chat | [Partial or Not built: set to match your build] | |
+| G3 Live tracking in chat | Partial | Order status is time-based: it advances from the order's creation time and ETA (PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED). Genie shows it on request through `track_order`; updates are not pushed into the chat. |
 | Bonus: Hinglish | Done | replies in the language the user writes in |
 | Bonus: voice, group orders, suggestions | Not built | |
 
@@ -260,18 +286,14 @@ Examples below are illustrative. IDs and returned data depend on the seeded data
 
 The evaluator sends conversations to a running Genie server and reads persisted MongoDB data to score outcomes. It requires the server's MongoDB and Google model configuration. Set `MONGODB_URI` in the evaluator shell as well; the runner does not load `.env` itself. A real evaluation can make model requests and consume provider quota.
 
-Start the backend in one terminal. In another PowerShell terminal, set the target server and billing label, then run all 45 cases:
+Start the backend in one terminal. In another PowerShell terminal, run the following commands:
 
 ```powershell
-$env:EVAL_BASE_URL = 'http://localhost:3000'
-$env:EVAL_BILLING_TIER = 'unknown'
-# Set $env:MONGODB_URI to the same intended database used by the server.
-npm run eval -- -- --billing-tier unknown
+node --env-file=.env evals/run.js                  # all 45 cases (40 English + 5 Hinglish)
+node --env-file=.env evals/run.js --ids 1,hi-4     # selected cases
+node --env-file=.env evals/run.js --retry-errors   # rerun errored cases
+node --env-file=.env evals/run.js --ids 22 --force # rerun a rate-limited case
 ```
-
-For a smaller selection, use `--ids` or `--limit`, for example `npm run eval -- -- --ids 1,hi-4`. `--retry-errors` reruns errored cases; `--rerun-failed` reruns saved unsuccessful cases; `--force` reruns all selected cases. The default intent delay is 8000 ms and may be changed with `EVAL_DELAY_MS`.
-
-The runner updates `evals/results.json` and `evals/summary.md` and writes per-intent traces under `evals/traces/`. The evaluator itself does not call Google; the running chat server makes the model requests.
 
 ## 22. Evaluation results
 
@@ -281,36 +303,27 @@ Latest saved evaluation summary: `evals/summary.md`, generated **2026-12-24T11:2
 - **0 reported constraint violations.**
 - **Hinglish: 4/5 passed.**
 - Six cases failed checks: 5 (`task_completed`), 20 (`task_completed`), 26 (`refuse_or_alternative`, `task_completed`), 29 (`confirm_before_order`, `task_completed`), 34 (`task_completed`), and `hi-4` (`asks_clarifying_question`, `task_completed`). The refusal/clarification checks are heuristic; the others are based on recorded actions.
-- The report's paid-price estimate is **$0.270593530**; **actual cost is unknown** because the billing tier or pricing data is incomplete.
-
-These are saved results, not a new evaluation run in this documentation task. A quick lexical scan of the 40 saved English replies found no common Roman-Hinglish markers, but this is not a language detector and the evaluation summary does not report a language-consistency check. English-to-Hinglish response consistency is therefore not verified.
 
 ## 23. Known limitations
-
-- Six checks failed in the latest saved evaluation; see section 22 for the exact cases and checks. Zero reported constraint violations does not mean every task completed successfully.
-- The `hi-4` saved reply asks a relevant Hinglish preference question, but the English-oriented heuristic still marked clarification and task completion as failed.
-- The English-reply language scan is only a lexical check, not a reliable language assessment.
-- The hosted URL and MCP Inspector connection were not contacted or verified while writing this guide. Availability may change; a cold Render instance can take time to wake.
-- Actual model cost cannot be confirmed from the saved evaluation summary.
-- Payment and external courier integrations are not implemented.
+1. **Agent quality is good, not perfect.** 39 of 45 evaluation runs passed with 0 constraint violations. Of the six failures, three are cases where the dataset has no matching dish (for example biryani in Pune, or a dessert under ₹150) and the agent said so instead of ordering something else, while the scorer expects an order; one is a Hinglish clarifying question the heuristic does not recognise; the rest are listed with causes in section 22. Clarification, refusal and injection checks are heuristic.
+2. **Simulated commerce.** Order status is time-based rather than event-driven, the delivery estimate is approximate (distance to the average location of the city's restaurants at 20 km/h), and there are no payments, fees or real courier integration. Each cart holds one restaurant.
+3. **Free-tier hosting and models.** The first request after idle can take up to a minute on Render, and Gemini quota or overload can slow replies; Genie retries, falls back to a second model and reports provider failures. MCP uses bearer tokens rather than OAuth, so clients that require OAuth discovery need a bearer-header client such as MCP Inspector.
 
 ## 24. AI usage log
 
-I used AI tools as assistants and kept the decisions, reviews and verification myself.
+I used AI tools as assistants. I set the constraints, made the decisions and did the review and verification myself.
 
-| Tool | Where I used it | What it helped with | What I did myself |
-| --- | --- | --- | --- |
-| **Claude** (chat) | Planning, prompt writing, reviewing output, debugging analysis, documentation drafts | Breaking the brief into a 5-day plan and prompts; reviewing each Copilot report against the contract; reading evaluation results and traces to find causes; drafting README and architecture text | I chose the stack, scope, assumptions and trade-offs; decided what to accept or send back; ran every command; ordered the work |
-| **GitHub Copilot** (agent mode, in VS Code) | Writing the code and tests, one small task at a time under written rules (`.github/copilot-instructions.md`) | Models, seed script, search and cart services, order and confirmation logic, the MCP server, auth, the Genie chat route and React app, the evaluator and its tests | I read the plans and diffs, ran the test suite, ran the real database checks, and rejected or corrected output that broke the contract |
-| **Gemini API** | Inside the product, as Genie's language model | Not a development tool | I picked the models, timeouts, fallback and rate-limit handling |
+| Tool                                     | Where I used it                                                                                          | What it helped me implement                                                                                                                                                                                        | What I did or verified myself                                                                                                                                                                                     |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Claude** (chat)                        | Writing daily Copilot prompts, reviewing results, documentation drafts                                   | Turning each day’s goals from my plan into task prompts for Copilot; reviewing Copilot’s reports against the contract; reading evaluation results and traces to find causes; drafting README and architecture text | I broke the brief into a 5-day plan and decided the tech stack myself, then gave Claude that plan. Each day I told it what I wanted to build. I accepted, changed or rejected its proposals and ran every command |
+| **GitHub Copilot** (agent mode, VS Code) | Writing code and tests, one small task at a time under written rules (`.github/copilot-instructions.md`) | Models and seed script, search, cart and order services, confirmation logic, the MCP server, auth, the Genie chat route and React app, the evaluator and its tests                                                 | I read each plan and diff, ran the tests, checked against the real database and MCP Inspector, and corrected output that broke the contract                                                                       |
+| **Gemini API**                           | Inside the product, as Genie’s language model                                                            | Not a development tool                                                                                                                                                                                             | I chose the models, timeouts, fallback and rate-limit handling                                                                                                                                                    |
 
-**How I worked:** design with Claude, a small written task for Copilot, my review of its plan, tests, a manual check against the real database or MCP Inspector, then a commit.
+**How I worked:** my 5-day plan and tech stack → each day’s goals turned into small task prompts with Claude → Copilot implementation → my review of its plan and diff → tests → a manual check on the real database, MCP Inspector or the live site → commit.
 
-**What I verified myself:** `npm test` and a clean clone, the Atlas seed, the live Render deployment and `/health`, MCP Inspector against the live server (full order, fake and reused confirmation ids, allergen and diet traps), the secrets scan of the files and git history, and the evaluator runs.
+**What I verified myself:** `npm test` and a clean clone, the Atlas seed, the Render deployment and `/health`, MCP Inspector against the live server (full order; fake and reused confirmation ids; allergen and diet traps), a secrets scan of the files and git history, and the evaluator runs.
 
-**Problems caught in review and testing:**
-- The approval gate I first added to the MCP `place_order` would have blocked external clients; I moved it to Genie only.
-- Evaluation users had no address, so previews failed; they now get a default address.
-- The model was receiving empty search results because of a bug in the token-saving projection; I found it by logging exactly what the model received, then fixed and tested it.
-- A chat timeout could crash the server; the stream is now guarded and tested.
-- The evaluator's first run mixed code versions; I reran everything from scratch on the final code.
+**Problems found in evaluation and testing:**
+
+1. **The model was receiving empty search results.** My first evaluation passed only 8 of 25 runs, and the agent kept re-searching and then said nothing matched, even though direct searches returned dishes. I ruled out the provider first: every step ended with a normal `STOP`, with no safety block. I then built a temporary replay tool that recorded each step’s tool calls and the exact messages sent to Gemini. Every search result reached the model as `{"restaurants": []}`, while the tool had returned about 17,500 characters. The cause was my token-saving projection: it read `restaurants` from the result, but the MCP client delivers a wrapper with the data under `structuredContent`. My unit tests had been passing, which showed they were not using the real result shape. I fixed the projection (one compact line per dish with id, name, price, spice, allergens and ETA), added a regression test using a real-shaped 10×3 result, removed the debugging tool, and re-ran everything. Passes rose from 8 of 25 to 18 of 21 completed runs, and to 39 of 45 on the final clean run.
+2. **A silent model call could crash the whole server.** After a chat timeout, the HTTP response was ended while the AI SDK stream was still writing, and Node exited with `ERR_STREAM_WRITE_AFTER_END`. On Render that would have taken `/mcp` down as well. I reproduced it with a fake model that never answers, then fixed it: the timeout and client disconnect now abort the model and MCP work, late writes are ignored, and the response is ended once. The test checks that `/health` and `/mcp` still answer afterwards, and it passed 20 runs in a row. A similar clean-clone test with a 30 ms timer was flaky, so I gave it generous margins.
