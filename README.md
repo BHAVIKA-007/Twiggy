@@ -64,7 +64,17 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the detailed diagrams, data model, 
 
 ## 6. Screenshots or demo GIF
 
-<img width="940" height="536" alt="image" src="https://github.com/user-attachments/assets/57dcf285-02d9-4007-978a-2c08f810b8dc" />
+**1. Login page**
+
+<img width="940" height="536" alt="Twiggy Genie login page" src="https://github.com/user-attachments/assets/57dcf285-02d9-4007-978a-2c08f810b8dc" />
+
+**2. Genie chat interface**
+
+<img width="897" height="488" alt="Twiggy Genie chat interface" src="https://github.com/user-attachments/assets/757fda23-a511-4726-9539-dcaddf09165d" />
+
+**3. MCP Inspector showing the available tools**
+
+<img width="587" height="449" alt="Twiggy Genie MCP Inspector" src="https://github.com/user-attachments/assets/72c446a2-78dd-4c46-bd53-8efa9a0a1404" />
 
 
 ## 7. Live application URL
